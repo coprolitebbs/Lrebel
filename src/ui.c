@@ -62,6 +62,13 @@ static ui_rect g_hud_btn[P_COUNT];       /* кнопка HUD */
 static ui_rect g_hud_btn_pressed[P_COUNT]; /* нажатая кнопка HUD */
 static ui_rect g_pb_start, g_pb_end, g_pb_fill, g_pb_track;
 
+/* Тайл-маркеры на карте: путь персонажа ({path_marker}, желтый
+ * незакрашенный квадрат) и мишень ({target_marker}, красный прицел —
+ * задел под прицеливание в режиме стрельбы). Секции в конфиге
+ * необязательны: w <= 0 — маркер не рисуется. */
+static ui_rect g_path_marker;            /* {path_marker}   */
+static ui_rect g_target_marker;          /* {target_marker} */
+
 static int parse_rect(const char *s, ui_rect *r)
 {
     int v[4];
@@ -178,6 +185,21 @@ int ui_init(const char *windows_cfg_path)
             memcpy(g_hud_btn_pressed, g_button_pressed,
                    sizeof(g_hud_btn_pressed));
         }
+        /* маркеры на карте: секции необязательны (нет секции — нет
+         * рисования соответствующего маркера) */
+        if (config_get(cfg, "path_marker", "tile", NULL))
+            load_rect(cfg, windows_cfg_path, "path_marker",
+                      "tile", &g_path_marker);
+        if (config_get(cfg, "target_marker", "tile", NULL))
+            load_rect(cfg, windows_cfg_path, "target_marker",
+                      "tile", &g_target_marker);
+        /* тайл маркера обязан лежать внутри изображения скина, иначе
+         * маркер не рисуется (секции необязательны) */
+        if (!rect_ok(&g_path_marker, g_skin))
+            g_path_marker.w = 0;
+        if (!rect_ok(&g_target_marker, g_skin))
+            g_target_marker.w = 0;
+
         if (load_rect(cfg, windows_cfg_path, "progressbar", "start",
                       &g_pb_start) != 0 ||
             load_rect(cfg, windows_cfg_path, "progressbar", "end",
@@ -500,4 +522,24 @@ void ui_progressbar_draw(int x, int y, int w, int h, float fraction)
     } else if (fw > 0) {
         draw_bar_tile(&g_pb_fill, x, y, fw, h);
     }
+}
+
+/* ------------------------------------------------------------ маркеры */
+
+/* Тайл-маркер, растянутый в прямоугольник на экране. Interior тайла
+ * прозрачен (незакрашенный квадрат пути, открытый центр мишени), поэтому
+ * сквозь маркер видна карта. Прямоугольник может быть любым размера —
+ * SDL масштабирует тайл 32x32 (масштаб "nearest", контур не размывается). */
+void ui_marker_draw(int marker, int x, int y, int w, int h)
+{
+    if (!g_skin || w <= 0 || h <= 0)
+        return;
+    const ui_rect *r = NULL;
+    if (marker == UI_MARKER_PATH)
+        r = &g_path_marker;
+    else if (marker == UI_MARKER_TARGET)
+        r = &g_target_marker;
+    if (!r || r->w <= 0 || r->h <= 0)
+        return;                      /* секции маркера в конфиге нет */
+    plat_draw_image(g_skin, r->x, r->y, r->w, r->h, x, y, w, h);
 }

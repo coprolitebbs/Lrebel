@@ -102,6 +102,18 @@ void ui_buttons_clear(void);
 /* Отрисовка всех отрисовываемых кнопок. */
 void ui_buttons_draw(void);
 
+/* --- маркеры на карте (img/windows.png + config/windows.cfg) --- */
+
+/* Виды маркеров для ui_marker_draw. */
+#define UI_MARKER_PATH    0  /* путь персонажа: желтый незакрашенный квадрат */
+#define UI_MARKER_TARGET  1  /* мишень: красный прицел (режим стрельбы)      */
+
+/* Рисует тайл-маркер, растянутый в прямоугольник (x, y, w, h) на экране.
+ * Тайл берется из img/windows.png ({path_marker}/{target_marker} в
+ * config/windows.cfg); interior тайла прозрачен — сквозь маркер видно
+ * карту. Если секции маркера в конфиге нет, ничего не рисуется. */
+void ui_marker_draw(int marker, int x, int y, int w, int h);
+
 /* --- окно и прогрессбар --- */
 
 /* Типовое информационное окно (рамка + полупрозрачный фон-паттерн). */

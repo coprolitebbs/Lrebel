@@ -3,8 +3,8 @@
  *
  * Отрисовка — через portable_posix.h (изображения, примитивы, мигающие
  * рамки), шрифт (font.h), типовые окна и кнопки (ui.h); карта (map.h),
- * описания объектов и персонажей (objects.h). Надписи хранятся в
- * Windows-1251 и собираются один раз при game_init.
+ * описания объектов и персонажей (objects.h), поиск пути (nav.h).
+ * Надписи хранятся в Windows-1251 и собираются один раз при game_init.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,20 +13,29 @@
 
 #include "portable_posix.h"
 #include "utf8_win1251.h"
+#include "readconfig.h"
 #include "font.h"
 #include "ui.h"
 #include "objects.h"
 #include "map.h"
+#include "nav.h"
 #include "inventory.h"
 #include "inventory_ui.h"
 #include "game.h"
 
 #define GAME_CFG        "config/editor.cfg" /* общий реестр с редактором  */
+#define MAIN_CFG        "config/main.cfg"   /* окно и скорость хода       */
 #define GTILES_PATH     "img/gtiles.png"
 #define HUDIMG_PATH     "img/hudimages.png" /* тайлы HUD/персонажей        */
 #define MAP_DIR         "maps"
 
-#define GAME_KEY_ESC    27  /* ASCII-код клавиши ESC */
+#define GAME_KEY_ESC    27  /* ASCII-код клавиши ESC                 */
+#define GAME_KEY_SPACE  ' ' /* ASCII-код клавиши SPACE (SDLK_SPACE)  */
+
+/* Пауза хода компьютера, секунд: прототип ИИ (cpu_turn_think) выполняется
+ * мгновенно, ход возвращается игроку после этой задержки (чтобы смену
+ * хода было видно). */
+#define GAME_CPU_TURN_PAUSE 1.0f
 
 /* --- стороны: у каждой стороны свой "туман войны" --- */
 enum { GAME_SIDE_PLAYER = 0, GAME_SIDE_CPU, GAME_SIDE_COUNT };
@@ -50,7 +59,71 @@ static int g_selected  = -1;           /* выбранный объект (ин�
 static int g_info_open = 0;            /* открыто окно описания (P)     */
 static int g_quit      = 0;            /* выход из игрового режима      */
 
+/* Индексы кнопок общего массива (используются в разных разделах файла):
+ * крестик окна описания и кнопка "Завершить ход" в панели HUD. */
+static int g_btn_info_close = -1;
+static int g_btn_end_turn   = -1;
+
 static unsigned g_last_ticks = 0;
+
+/* --------------------------------------------- последовательность ходов */
+
+/* Осталось шагов у каждого объекта карты на текущий ход: сбрасывается
+ * в начале хода стороны (game_turn_begin) через objects_char_steps,
+ * уменьшается на длину пройденного пути. У не-персонажей — 0. */
+static int g_steps[MAP_OBJECTS_MAX];
+
+/* Запас шагов каждого юнита на НАЧАЛО текущего хода (эталон): юнит, еще
+ * не делавший ходов, имеет g_steps[i] == g_steps_turn[i]. Нужно для
+ * проверки при завершении хода по SPACE: если у игрока есть такие юниты
+ * — сначала окно подтверждения "Действительно завершить ход?". */
+static int g_steps_turn[MAP_OBJECTS_MAX];
+
+/* Пауза хода компьютера: после завершения хода игрока ход возвращается
+ * игроку через GAME_CPU_TURN_PAUSE секунд. */
+static float g_turn_timer = 0.0f;
+
+/* ------------------------- завершение хода и конец партии ------------- */
+
+/* Окно подтверждения завершения хода (SPACE): открывается, если у игрока
+ * есть юниты, которые еще не делали ходов (запас шагов не уменьшался).
+ * "Отмена" (или ESC) закрывает окно — игрок продолжает делать ход;
+ * "Ок" передает ход компьютеру (end_turn_to_cpu). Пока окно открыто,
+ * игра модальна: клавиши и клики мимо кнопок игнорируются. */
+static int g_confirm_open       = 0;
+static int g_btn_confirm_ok     = -1;
+static int g_btn_confirm_cancel = -1;
+
+/* Окно результата партии (победа/поражение): открывается перед переходом
+ * инициативы хода, если у одной из сторон не осталось юнитов со здоровьем
+ * больше 0. Кнопка "Ок" возвращает в главное меню (выход из игрового
+ * режима — g_quit). */
+static int g_gameover_open   = 0;
+static int g_gameover_win    = 0; /* 1 — победа игрока, 0 — поражение */
+static int g_btn_gameover_ok = -1;
+
+/* ----------------------------------- перемещение персонажа (клавиша J) */
+
+/* Режим перемещения выбранного персонажа: от него к ячейке под курсором
+ * рисуется путь желтыми квадратиками; ЛКМ проводит персонажа по пути. */
+static int g_move_mode = 0;
+
+/* Путь под курсором мыши (пересчитывается при смене ячейки курсора):
+ * длина не больше остатка шагов выбранного персонажа. */
+static nav_path g_hover_path;
+static int g_hover_computed = 0;      /* путь посчитан для (g_hover_cx,cy) */
+static int g_hover_cx, g_hover_cy;    /* ячейка курсора для g_hover_path   */
+
+/* Перемещение по пути (анимация): персонаж идет от ячейки к ячейке с
+ * задержкой g_move_delay (config/main.cfg, секция {main}, move_delay).
+ * После завершения остаток шагов уменьшается на длину пути. */
+static int   g_move_active = 0;       /* персонаж идет по пути             */
+static int   g_move_unit   = -1;      /* индекс идущего объекта            */
+static nav_path g_move_path;          /* путь, по которому идет            */
+static int   g_move_next   = 0;       /* индекс следующего шага пути       */
+static float g_move_timer  = 0.0f;    /* время с начала текущего шага, сек */
+static float g_move_from_x, g_move_from_y; /* ячейка начала текущего шага  */
+static float g_move_delay  = 0.15f;   /* задержка шага, сек (config)       */
 
 /* --- строки интерфейса (Windows-1251) --- */
 static char g_txt_turn_player[32];  /* "игрок"                             */
@@ -78,6 +151,12 @@ static char g_txt_yes[16], g_txt_no[16]; /* "да"/"нет"                     
 static char g_txt_class[OBJ_CLASS_COUNT][32]; /* "Тип: оружие" и т.п.     */
 static char g_txt_btn_close[16];    /* глиф-крестик окна описания          */
 static char g_txt_btn_end_turn[32]; /* надпись кнопки "Завершить ход"      */
+static char g_fmt_steps_left[80];   /* "Осталось шагов: %d"                */
+static char g_txt_confirm[48];      /* "Действительно завершить ход?"      */
+static char g_txt_btn_ok[16];       /* надпись кнопки "Ок"                 */
+static char g_txt_btn_cancel[16];   /* надпись кнопки "Отмена"             */
+static char g_txt_win[48];          /* "Победа! Все противники уничтожены" */
+static char g_txt_lose[48];         /* "Поражение. Повстанцы победили"     */
 
 static void init_strings(void)
 {
@@ -87,8 +166,8 @@ static void init_strings(void)
     utf8_to_win1251("Юниты: игрок %d | компьютер %d",
                     g_fmt_units, sizeof(g_fmt_units));
     utf8_to_win1251("Выбран: %s", g_fmt_selected, sizeof(g_fmt_selected));
-    utf8_to_win1251("WASD камера | ЛКМ выбор | I инвентарь | P описание "
-                    "| ESC меню",
+    utf8_to_win1251("WASD камера | ЛКМ выбор | J перемещение | I инвентарь "
+                    "| P описание | SPACE конец хода | ESC меню",
                     g_txt_hint, sizeof(g_txt_hint));
     utf8_to_win1251("Управление: %s", g_fmt_ctrl, sizeof(g_fmt_ctrl));
     utf8_to_win1251("Дальность видимости: %d", g_fmt_vis, sizeof(g_fmt_vis));
@@ -106,6 +185,8 @@ static void init_strings(void)
     utf8_to_win1251("Мораль: %d", g_fmt_morale, sizeof(g_fmt_morale));
     utf8_to_win1251("Броня: %d", g_fmt_armor, sizeof(g_fmt_armor));
     utf8_to_win1251("Шагов за ход: %d", g_fmt_steps, sizeof(g_fmt_steps));
+    utf8_to_win1251("Осталось шагов: %d", g_fmt_steps_left,
+                    sizeof(g_fmt_steps_left));
     utf8_to_win1251("Командир: %s", g_fmt_commander, sizeof(g_fmt_commander));
     utf8_to_win1251("да", g_txt_yes, sizeof(g_txt_yes));
     utf8_to_win1251("нет", g_txt_no, sizeof(g_txt_no));
@@ -120,6 +201,14 @@ static void init_strings(void)
     utf8_to_win1251("X", g_txt_btn_close, sizeof(g_txt_btn_close));
     utf8_to_win1251("Завершить ход", g_txt_btn_end_turn,
                     sizeof(g_txt_btn_end_turn));
+    utf8_to_win1251("Действительно завершить ход?", g_txt_confirm,
+                    sizeof(g_txt_confirm));
+    utf8_to_win1251("Ок", g_txt_btn_ok, sizeof(g_txt_btn_ok));
+    utf8_to_win1251("Отмена", g_txt_btn_cancel, sizeof(g_txt_btn_cancel));
+    utf8_to_win1251("Победа! Все противники уничтожены", g_txt_win,
+                    sizeof(g_txt_win));
+    utf8_to_win1251("Поражение. Повстанцы победили", g_txt_lose,
+                    sizeof(g_txt_lose));
 }
 
 /* ------------------------------------------------------------ юниты/стороны */
@@ -130,7 +219,11 @@ static int is_unit_type(int type)
            type < OBJ_TYPE_CHAR_FIRST + OBJ_TYPE_CHAR_COUNT;
 }
 
-/* Сторона юнита: по флагу player типа персонажа (config/editor.cfg). */
+/* Сторона юнита: по флагу player типа персонажа (config/editor.cfg).
+ * Юниты на карте пока не связаны с конкретными описаниями {characterN}
+ * (поле is_player в character_desc), поэтому «управляется игроком»
+ * определяется флагом player типа персонажа; при связывании юнитов
+ * с описаниями сюда добавится чтение objects_character(...)->is_player. */
 static int unit_side(int type)
 {
     return map_char_types[type].player ? GAME_SIDE_PLAYER : GAME_SIDE_CPU;
@@ -185,9 +278,11 @@ static void fog_reveal(unsigned char *fog, const game_map *m,
     }
 }
 
-/* Начало хода стороны: раскрытие тумана войны вокруг всех юнитов стороны.
- * Вызывается при старте карты для обеих сторон; в дальнейшем — для
- * юнитов стороны при старте каждого нового хода игрока или компьютера. */
+/* Начало хода стороны: раскрытие тумана войны вокруг всех юнитов стороны
+ * и сброс их запаса шагов на число шагов, вычисленное для каждого
+ * персонажа из его параметров и веса снаряжения (objects_char_steps,
+ * механика Rebel Star DOS). Вызывается при старте карты для обеих сторон
+ * и в начале каждого нового хода игрока или компьютера. */
 static void game_turn_begin(int side)
 {
     for (int i = 0; i < g_map.object_count; i++) {
@@ -195,7 +290,215 @@ static void game_turn_begin(int side)
         if (!is_unit_type(o->type) || unit_side(o->type) != side)
             continue;
         fog_reveal(g_fog[side], &g_map, o->x, o->y, unit_vis_range());
+        /* сброс шагов на начало хода; вес — из инвентаря персонажа */
+        inventory *inv = map_object_inventory(&g_map, i);
+        g_steps[i] = objects_char_steps(&o->stats,
+                                        inventory_weight_kg(inv));
+        g_steps_turn[i] = g_steps[i]; /* юнит еще не делал ходов в ходу */
     }
+    if (side == GAME_SIDE_PLAYER) {
+        /* новый ход игрока: режим перемещения сброшен, путь под курсором
+         * устарел (пересчитается после включения режима клавишей J) */
+        g_move_mode = 0;
+        g_hover_computed = 0;
+        g_hover_path.step_count = 0;
+    }
+}
+
+/* -------------------------------- завершение хода и конец партии ------ */
+
+static void hud_add_end_turn_button(void); /* кнопка HUD (раздел HUD)     */
+static void end_turn_to_cpu(void);         /* передача хода компьютеру    */
+static void cb_gameover_ok(void);          /* кнопка "Ок" окна результата */
+
+/* Живые юниты стороны (здоровье больше 0; трупы не считаются). Использу-
+ * ется для проверки окончания партии перед переходом инициативы хода. */
+static int side_alive(int side)
+{
+    for (int i = 0; i < g_map.object_count; i++) {
+        const map_object *o = &g_map.objects[i];
+        if (is_unit_type(o->type) && unit_side(o->type) == side &&
+            o->stats.health > 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Есть ли у игрока юниты, которые еще не делали ходов в текущем ходу
+ * (запас шагов остался равным запасу на начало хода; трупы не
+ * учитываются). Используется при завершении хода по SPACE. */
+static int player_has_unmoved_units(void)
+{
+    for (int i = 0; i < g_map.object_count; i++) {
+        const map_object *o = &g_map.objects[i];
+        if (!is_unit_type(o->type) || unit_side(o->type) != GAME_SIDE_PLAYER)
+            continue;
+        if (o->stats.health <= 0)
+            continue;
+        if (g_steps[i] == g_steps_turn[i])
+            return 1;
+    }
+    return 0;
+}
+
+/* Открыто ли модальное окно (подтверждение завершения хода или результат
+ * партии): пока оно открыто, игра "заморожена" — клавиатура, мышь, камера
+ * и смена хода не работают. */
+static int dialog_open(void)
+{
+    return g_confirm_open || g_gameover_open;
+}
+
+/* Ход компьютера: "обдумывание" ходов и выполнение шагов юнитов,
+ * управляемых CPU. Пока — прототип: ничего не делает, и после паузы
+ * ход возвращается игроку. В дальнейшем сюда впишется логика ИИ
+ * (выбор действий, перемещения и атаки юнитов компьютера). */
+static void cpu_turn_think(void)
+{
+    /* TODO: логика выполнения ходов юнитов компьютера */
+}
+
+/* Геометрия окна подтверждения завершения хода: центр экрана, 2/5 ширины
+ * и 1/5 высоты экрана. Общая для confirm_open (кнопки) и отрисовки. */
+static void confirm_rect(int *wx, int *wy, int *ww, int *wh)
+{
+    int sw = plat_screen_width();
+    int sh = plat_screen_height();
+    *ww = sw * 2 / 5;
+    *wh = sh / 5;
+    *wx = (sw - *ww) / 2;
+    *wy = (sh - *wh) / 2;
+}
+
+/* Геометрия окна результата партии: центр экрана, половина ширины и
+ * четверть высоты экрана. */
+static void gameover_rect(int *wx, int *wy, int *ww, int *wh)
+{
+    int sw = plat_screen_width();
+    int sh = plat_screen_height();
+    *ww = sw / 2;
+    *wh = sh / 4;
+    *wx = (sw - *ww) / 2;
+    *wy = (sh - *wh) / 2;
+}
+
+/* Закрытие окна подтверждения без завершения хода ("Отмена", ESC):
+ * игрок продолжает делать ход; кнопка HUD восстанавливается (общий
+ * массив кнопок был очищен при открытии окна). */
+static void confirm_close(void)
+{
+    g_confirm_open = 0;
+    g_btn_confirm_ok = -1;
+    g_btn_confirm_cancel = -1;
+    ui_buttons_clear();
+    hud_add_end_turn_button();
+}
+
+static void cb_confirm_cancel(void)
+{
+    confirm_close();
+}
+
+/* "Ок": ход завершается и передается компьютеру; кнопка HUD
+ * восстанавливается — она видна и в ход компьютера, как и раньше. */
+static void cb_confirm_ok(void)
+{
+    g_confirm_open = 0;
+    g_btn_confirm_ok = -1;
+    g_btn_confirm_cancel = -1;
+    ui_buttons_clear();
+    hud_add_end_turn_button();
+    end_turn_to_cpu();
+}
+
+/* Открытие окна подтверждения: модально — в общем массиве остаются
+ * только кнопки этого окна ("Ок" и "Отмена"); кнопка HUD убирается
+ * (SPACE не работает при открытых окнах описания/инвентаря, поэтому
+ * больше ничего восстанавливать не нужно). */
+static void confirm_open(void)
+{
+    g_confirm_open = 1;
+    ui_buttons_clear();
+    g_btn_end_turn = -1;
+
+    int wx, wy, ww, wh;
+    confirm_rect(&wx, &wy, &ww, &wh);
+    int bw = ww * 2 / 5;         /* ширина кнопки                        */
+    int bh = wh / 4;             /* высота кнопки                        */
+    int gap = ww / 10;           /* промежуток между кнопками            */
+    int by = wy + wh - bh - bh / 2;
+    int x0 = wx + (ww - (bw * 2 + gap)) / 2;
+    g_btn_confirm_ok = ui_button_add(x0, by, bw, bh, g_txt_btn_ok,
+                                     cb_confirm_ok);
+    g_btn_confirm_cancel = ui_button_add(x0 + bw + gap, by, bw, bh,
+                                         g_txt_btn_cancel,
+                                         cb_confirm_cancel);
+}
+
+/* Кнопка "Ок" окна результата партии: выход в главное меню — game_run
+ * завершается, и управление возвращается главному циклу (main.c). */
+static void cb_gameover_ok(void)
+{
+    g_quit = 1;
+}
+
+/* Окно результата партии: победа (win != 0) или поражение (win == 0).
+ * Партия завершена: в общем массиве остается только кнопка "Ок". */
+static void game_over_show(int win)
+{
+    g_gameover_open = 1;
+    g_gameover_win = win ? 1 : 0;
+    g_move_mode = 0;
+    g_hover_computed = 0;
+    g_hover_path.step_count = 0;
+    ui_buttons_clear();
+    g_btn_end_turn = -1;
+    g_btn_confirm_ok = -1;
+    g_btn_confirm_cancel = -1;
+
+    int wx, wy, ww, wh;
+    gameover_rect(&wx, &wy, &ww, &wh);
+    int bw = ww * 2 / 5;
+    int bh = wh / 4;
+    g_btn_gameover_ok = ui_button_add(wx + (ww - bw) / 2,
+                                      wy + wh - bh - bh / 2, bw, bh,
+                                      g_txt_btn_ok, cb_gameover_ok);
+}
+
+/* Завершение хода игрока и передача инициативы компьютеру (кнопка
+ * "Завершить ход", SPACE без неходивших юнитов, "Ок" в окне
+ * подтверждения). Перед переходом инициативы проверяется окончание
+ * партии: если у одной из сторон не осталось живых юнитов, партия
+ * завершается окном победы/поражения (ход при этом не передается). */
+static void end_turn_to_cpu(void)
+{
+    if (g_turn != GAME_SIDE_PLAYER || g_move_active || dialog_open())
+        return;          /* завершить ход можно только в свой ход,
+                          * когда персонаж не идет по пути и не открыто
+                          * модальное окно */
+    g_move_mode = 0;     /* режим перемещения завершившего ход игрока */
+    g_hover_computed = 0;
+    g_hover_path.step_count = 0;
+
+    /* проверка окончания партии ПЕРЕД переходом инициативы хода */
+    if (!side_alive(GAME_SIDE_PLAYER)) {
+        game_over_show(0);       /* у игрока только трупы: повстанцы    */
+        return;                  /* победили, игрок проиграл            */
+    }
+    if (!side_alive(GAME_SIDE_CPU)) {
+        game_over_show(1);       /* живых юнитов CPU не осталось:       */
+        return;                  /* игрок победил                       */
+    }
+
+    g_turn = GAME_SIDE_CPU;
+    g_turn_timer = GAME_CPU_TURN_PAUSE;
+    game_turn_begin(GAME_SIDE_CPU);
+}
+
+/* Кнопка "Завершить ход" в панели HUD (см. hud_add_end_turn_button). */
+static void cb_end_turn(void)
+{
+    end_turn_to_cpu();
 }
 
 /* Подсчет юнитов сторон: победа в дальнейшем присваивается стороне,
@@ -213,9 +516,6 @@ static void game_count_units(void)
 
 /* ------------------------------------------------------------- HUD */
 
-static int g_btn_info_close = -1;   /* крестик окна описания               */
-static int g_btn_end_turn   = -1;   /* кнопка "Завершить ход" в HUD        */
-
 /* Высота панели HUD — 20% высоты экрана. */
 static int hud_height(void)
 {
@@ -223,8 +523,8 @@ static int hud_height(void)
 }
 
 /* (Пере)создание кнопки "Завершить ход" в правом нижнем углу панели
- * HUD (скин {hud_button} из config/windows.cfg). Пока без обработчика —
- * механику ходов возьмем из Rebel Star для DOS позже. Кнопка
+ * HUD (скин {hud_button} из config/windows.cfg): по нажатию ход игрока
+ * завершается и переходит компьютеру (cb_end_turn). Кнопка
  * пересоздается после каждого ui_buttons_clear, потому что окно
  * описания очищает общий массив кнопок. */
 static void hud_add_end_turn_button(void)
@@ -236,7 +536,8 @@ static void hud_add_end_turn_button(void)
     int bh = hh * 3 / 8;         /* высота: 3/8 высоты панели             */
     int bx = sw - bw - hh / 8;   /* отступ от правого края                */
     int by = sh - bh - hh / 16;  /* у нижнего края панели HUD             */
-    g_btn_end_turn = ui_button_add(bx, by, bw, bh, g_txt_btn_end_turn, NULL);
+    g_btn_end_turn = ui_button_add(bx, by, bw, bh, g_txt_btn_end_turn,
+                                   cb_end_turn);
     if (g_btn_end_turn >= 0)
         ui_button_set_skin(g_btn_end_turn, UI_SKIN_HUD);
 }
@@ -300,6 +601,170 @@ static void game_select_at(int mx, int my)
     }
 }
 
+/* ----------------------------------- режим перемещения персонажа (J) */
+
+/* Фильтр запрещенных ячеек для поиска пути: ячейки, занятые ПЕРСОНАЖАМИ
+ * (свой или чужой юнит), кроме самого движущегося. Подбираемые предметы
+ * (оружие, боеприпасы, аптечки — не персонажи) путь НЕ запрещают:
+ * персонаж может пройти по ячейке с предметом и встать на него — так
+ * работает последующее подбирание предметов; предмет при этом остается
+ * лежать под персонажем (предметы рисуются до персонажей, см. map_draw).
+ * user — индекс движущегося объекта (как intptr_t). */
+static int nav_blocked_by_objects(const game_map *m, int cx, int cy,
+                                  void *user)
+{
+    int self = (int)(intptr_t)user;
+    int idx = map_object_index_at(m, cx, cy);
+    if (idx < 0 || idx == self)
+        return 0;                    /* пусто или своя ячейка — можно    */
+    return is_unit_type(m->objects[idx].type);
+}
+
+/* Выбран ли юнит игрока, которым можно управлять (ход игрока, юнит
+ * выбран, юнит управляется игроком). */
+static int move_char_selected(void)
+{
+    if (g_turn != GAME_SIDE_PLAYER ||
+        g_selected < 0 || g_selected >= g_map.object_count)
+        return 0;
+    const map_object *o = &g_map.objects[g_selected];
+    return is_unit_type(o->type) && unit_side(o->type) == GAME_SIDE_PLAYER;
+}
+
+/* Пересчет пути под курсором мыши в режиме перемещения: от ячейки
+ * выбранного персонажа к ячейке под курсором, длиной не больше остатка
+ * шагов персонажа. Пересчитывается при смене ячейки курсора (и после
+ * сброса g_hover_computed). Когда путь найден, персонаж поворачивается
+ * к своему первому шагу. */
+static void hover_path_update(void)
+{
+    if (!g_move_mode || g_move_active || !move_char_selected()) {
+        g_hover_path.step_count = 0;
+        return;
+    }
+    int mx, my;
+    plat_mouse_pos(&mx, &my);
+    float wx, wy;
+    map_screen_to_world(&g_cam, mx, my, &wx, &wy);
+    int cx = (int)floorf(wx), cy = (int)floorf(wy);
+    if (cx < 0 || cy < 0 || cx >= g_map.w || cy >= g_map.h) {
+        g_hover_path.step_count = 0;
+        return;                  /* курсор вне карты — пути нет */
+    }
+    if (g_hover_computed && g_hover_cx == cx && g_hover_cy == cy)
+        return;                  /* ячейка не изменилась — путь актуален */
+
+    g_hover_cx = cx;
+    g_hover_cy = cy;
+    const map_object *o = &g_map.objects[g_selected];
+    g_hover_path = nav_find_path(&g_map, (int)floorf(o->x),
+                                 (int)floorf(o->y), cx, cy,
+                                 g_steps[g_selected],
+                                 nav_blocked_by_objects,
+                                 (void *)(intptr_t)g_selected);
+    g_hover_computed = 1;
+
+    if (g_hover_path.step_count > 0) {
+        /* поворот персонажа к первому шагу найденного пути */
+        int dx = (int)g_hover_path.steps[0][0] - (int)floorf(o->x);
+        int dy = (int)g_hover_path.steps[0][1] - (int)floorf(o->y);
+        int dir = map_dir_from_delta(dx, dy);
+        if (dir >= 0)
+            g_map.objects[g_selected].dir = dir;
+    }
+}
+
+/* Начало перемещения по пути под курсором (ЛКМ в режиме перемещения).
+ * Возвращает 1, если перемещение началось. */
+static int try_start_move(int mx, int my)
+{
+    if (!move_char_selected() || g_steps[g_selected] <= 0)
+        return 0;
+
+    /* путь должен быть посчитан именно для ячейки под курсором */
+    float wx, wy;
+    map_screen_to_world(&g_cam, mx, my, &wx, &wy);
+    int cx = (int)floorf(wx), cy = (int)floorf(wy);
+    if (!g_hover_computed || g_hover_cx != cx || g_hover_cy != cy ||
+        g_hover_path.step_count == 0)
+        return 0;
+
+    map_object *o = &g_map.objects[g_selected];
+    g_move_active = 1;
+    g_move_unit = g_selected;
+    g_move_path = g_hover_path;
+    g_move_next = 0;
+    g_move_timer = 0.0f;
+    g_move_from_x = o->x;
+    g_move_from_y = o->y;
+
+    /* персонаж сразу поворачивается к первому шагу пути */
+    int dx = (int)g_move_path.steps[0][0] - (int)floorf(o->x);
+    int dy = (int)g_move_path.steps[0][1] - (int)floorf(o->y);
+    int dir = map_dir_from_delta(dx, dy);
+    if (dir >= 0)
+        o->dir = dir;
+    return 1;
+}
+
+/* Анимация перемещения по пути: за каждый шаг (g_move_delay секунд)
+ * персонаж смещается в следующую ячейку пути, поворачиваясь к ней;
+ * по приходу в ячейку раскрывается "туман войны" вокруг него.
+ * После завершения остаток шагов уменьшается на длину пройденного
+ * пути; шаги кончились — до следующего хода персонаж не ходит. */
+static void movement_update(float dt)
+{
+    if (!g_move_active)
+        return;
+    if (g_move_unit < 0 || g_move_unit >= g_map.object_count) {
+        g_move_active = 0;
+        return;
+    }
+    map_object *o = &g_map.objects[g_move_unit];
+    if (g_move_delay <= 0.0f)
+        g_move_delay = 0.01f;
+
+    g_move_timer += dt;
+    while (g_move_timer >= g_move_delay) {
+        g_move_timer -= g_move_delay;
+
+        /* завершение текущего шага: встать в ячейку шага */
+        o->x = (float)g_move_path.steps[g_move_next][0];
+        o->y = (float)g_move_path.steps[g_move_next][1];
+        fog_reveal(g_fog[GAME_SIDE_PLAYER], &g_map, o->x, o->y,
+                   unit_vis_range());
+        g_move_next++;
+
+        if (g_move_next >= g_move_path.step_count) {
+            /* путь пройден: остаток шагов уменьшается на длину пути */
+            g_steps[g_move_unit] -= g_move_path.step_count;
+            if (g_steps[g_move_unit] < 0)
+                g_steps[g_move_unit] = 0;
+            g_move_active = 0;
+            g_hover_computed = 0;  /* путь от новой позиции пересчитается */
+            g_hover_path.step_count = 0;
+            return;
+        }
+
+        /* повернуться к следующему шагу и начать следующий интервал */
+        int dx = (int)g_move_path.steps[g_move_next][0] - (int)floorf(o->x);
+        int dy = (int)g_move_path.steps[g_move_next][1] - (int)floorf(o->y);
+        int dir = map_dir_from_delta(dx, dy);
+        if (dir >= 0)
+            o->dir = dir;
+        g_move_from_x = o->x;
+        g_move_from_y = o->y;
+    }
+
+    /* плавное смещение внутри текущего шага: от ячейки g_move_from_*
+     * к ячейке следующего шага пути */
+    float t = g_move_timer / g_move_delay;
+    o->x = g_move_from_x + ((float)g_move_path.steps[g_move_next][0] -
+                            g_move_from_x) * t;
+    o->y = g_move_from_y + ((float)g_move_path.steps[g_move_next][1] -
+                            g_move_from_y) * t;
+}
+
 /* ------------------------------------------------------------- ввод */
 
 static void game_handle_keys(void)
@@ -307,6 +772,31 @@ static void game_handle_keys(void)
     int key = plat_last_key();
     if (key == 0)
         return;
+
+    /* модальные окна: пока открыто окно подтверждения, ESC работает как
+     * "Отмена", остальные клавиши игнорируются; окно результата партии
+     * закрывается только кнопкой "Ок" */
+    if (dialog_open()) {
+        if (g_confirm_open && key == GAME_KEY_ESC)
+            confirm_close();
+        return;
+    }
+
+    if (key == GAME_KEY_SPACE) {
+        /* SPACE: завершение хода игрока. Если есть юниты, еще не делавшие
+         * ходов (запас шагов не уменьшался) — сначала окно подтверждения;
+         * иначе ход передается компьютеру сразу. Пока персонаж идет по
+         * пути или открыты окна описания/инвентаря — SPACE не работает */
+        if (g_turn == GAME_SIDE_PLAYER && !g_move_active && !g_info_open &&
+            !inventory_ui_is_open()) {
+            if (player_has_unmoved_units())
+                confirm_open();
+            else
+                end_turn_to_cpu();
+        }
+        return;
+    }
+
     if (key == 'i' || key == 'I') {
         /* окно инвентаря юнита игрока в левой половине окна: открывается
          * по "I", закрывается повторным нажатием; инвентарь загружается
@@ -339,13 +829,34 @@ static void game_handle_keys(void)
         }
         return;
     }
+    if (key == 'j' || key == 'J') {
+        /* режим перемещения выбранного персонажа: включается и выключается
+         * повторным нажатием; включается в ход игрока для выбранного юнита
+         * игрока (пока открыты окна описания/инвентаря — только закрытие);
+         * выключение доступно всегда, чтобы не блокировать управление */
+        if (g_move_mode) {
+            g_move_mode = 0;
+            g_hover_computed = 0;
+            g_hover_path.step_count = 0;
+        } else if (!g_info_open && !inventory_ui_is_open() &&
+                   move_char_selected()) {
+            g_move_mode = 1;
+            g_hover_computed = 0;       /* путь пересчитается заново    */
+            g_hover_path.step_count = 0;
+        }
+        return;
+    }
     if (key == GAME_KEY_ESC) {
         if (inventory_ui_is_open())
             inventory_ui_close(); /* первый ESC закрывает инвентарь      */
         else if (g_info_open)
             info_close();         /* второй — окно описания             */
-        else
-            g_quit = 1;           /* третий — выход в главное меню      */
+        else if (g_move_mode) {
+            g_move_mode = 0;      /* четвертый — режим перемещения      */
+            g_hover_computed = 0;
+            g_hover_path.step_count = 0;
+        } else
+            g_quit = 1;           /* иначе — выход в главное меню       */
     }
 }
 
@@ -381,13 +892,33 @@ static void game_handle_mouse(void)
     if (window_open)
         return;
 
+    /* модальные окна (подтверждение завершения хода, результат партии):
+     * клики мимо их кнопок съедаются — карта под окном не реагирует */
+    if (g_confirm_open || g_gameover_open)
+        return;
+
     int mx, my;
     plat_mouse_pos(&mx, &my);
+
+    /* режим перемещения (J) забирает клики целиком: ЛКМ проводит
+     * персонажа по показанному пути; клик по ячейке без пути (заблоки-
+     * рована, недостижима или шагов не хватает) ничего не делает;
+     * пока персонаж идет, клики игнорируются до конца перемещения */
+    if (g_move_mode && (g_move_active || move_char_selected())) {
+        if (!g_move_active)
+            try_start_move(mx, my);
+        return;
+    }
+
     game_select_at(mx, my);
     if (g_selected < 0)
         info_close();        /* выбор снят — окно описания закрывается */
-    else if (g_selected != sel_old)
+    else if (g_selected != sel_old) {
         inventory_ui_close(); /* выбор сменился — инвентарь закрывается */
+        /* путь под курсором был посчитан для прежнего юнита */
+        g_hover_computed = 0;
+        g_hover_path.step_count = 0;
+    }
 }
 
 /* ------------------------------------------------------------- отрисовка */
@@ -514,6 +1045,9 @@ static void draw_info_window(void)
                      objects_char_steps(&o->stats, kg));
         }
         if (n < 12)
+            snprintf(line[n++], sizeof(line[0]), g_fmt_steps_left,
+                     g_steps[g_selected]);
+        if (n < 12)
             snprintf(line[n++], sizeof(line[0]), g_fmt_commander,
                      o->stats.commander ? g_txt_yes : g_txt_no);
 
@@ -583,6 +1117,70 @@ static void draw_info_window(void)
         ui_button_draw(&ui_buttons[g_btn_info_close]);
 }
 
+/* Окно подтверждения завершения хода: надпись "Действительно завершить
+ * ход?" и кнопки "Ок"/"Отмена" (созданы в confirm_open; в общем массиве
+ * кнопок — только они). Рисуется поверх всех остальных окон. */
+static void draw_confirm_window(void)
+{
+    int sh = plat_screen_height();
+    int wx, wy, ww, wh;
+    confirm_rect(&wx, &wy, &ww, &wh);
+    ui_window_draw(wx, wy, ww, wh);
+
+    float size = 0.02f;
+    int glyph = (int)(size * (float)sh + 0.5f);
+    int tw = string_width(g_txt_confirm, size);
+    draw_string(g_txt_confirm, wx + (ww - tw) / 2, wy + wh / 4 - glyph / 2,
+                size);
+
+    ui_buttons_draw();
+}
+
+/* Окно результата партии: "Победа!..." или "Поражение..." и кнопка "Ок"
+ * (выход в главное меню). Рисуется поверх всех остальных окон. */
+static void draw_gameover_window(void)
+{
+    int sh = plat_screen_height();
+    int wx, wy, ww, wh;
+    gameover_rect(&wx, &wy, &ww, &wh);
+    ui_window_draw(wx, wy, ww, wh);
+
+    const char *msg = g_gameover_win ? g_txt_win : g_txt_lose;
+    float size = 0.02f;
+    int glyph = (int)(size * (float)sh + 0.5f);
+    int tw = string_width(msg, size);
+    draw_string(msg, wx + (ww - tw) / 2, wy + wh / 4 - glyph / 2, size);
+
+    ui_buttons_draw();
+}
+
+/* Желтые квадратики пути персонажа в режиме перемещения (J): по одному
+ * квадрату на каждую ячейку найденного пути от персонажа к ячейке под
+ * курсором (сама ячейка персонажа не отмечается). Квадрат — тайл из
+ * img/windows.png ({path_marker} в config/windows.cfg, через
+ * ui_marker_draw): незакрашенный (только контур), interior прозрачен —
+ * сквозь него видно карту; перерисовывается по мере надобности.
+ * Рисуются поверх карты до панели HUD и модальных окон. */
+static void draw_move_path(void)
+{
+    if (!g_move_mode || g_move_active || g_turn != GAME_SIDE_PLAYER)
+        return;
+    float tpx = map_tile_px(&g_cam);
+    int tpi = tpx >= 1.0f ? (int)tpx : 1;
+    int inset = tpi / 5;             /* квадрат меньше клетки карты      */
+    int side = tpi - 2 * inset;
+    int sw = plat_screen_width();
+    int sh = plat_screen_height();
+    for (int k = 0; k < g_hover_path.step_count; k++) {
+        int sx = (int)(((float)g_hover_path.steps[k][0] - g_cam.x) * tpx +
+                       (float)sw / 2.0f);
+        int sy = (int)(((float)g_hover_path.steps[k][1] - g_cam.y) * tpx +
+                       (float)sh / 2.0f);
+        ui_marker_draw(UI_MARKER_PATH, sx + inset, sy + inset,
+                       side, side);
+    }
+}
+
 static void game_draw(void)
 {
     int sw = plat_screen_width();
@@ -592,6 +1190,9 @@ static void game_draw(void)
 
     /* карта и объекты; в тумане войны игрока ничего не рисуется */
     map_draw(&g_map, &g_cam, g_tiles, g_fog[GAME_SIDE_PLAYER], 0);
+
+    /* путь персонажа желтыми квадратиками (режим перемещения, J) */
+    draw_move_path();
 
     /* мигающая рамка выделенного объекта: светло-синяя у юнитов игрока,
      * зеленая у прочих объектов (юниты противника, предметы) */
@@ -622,6 +1223,13 @@ static void game_draw(void)
     if (inventory_ui_is_open())
         inventory_ui_draw();
 
+    /* модальные окна — поверх всего: подтверждение завершения хода
+     * (SPACE) и результат партии (победа/поражение) */
+    if (g_confirm_open)
+        draw_confirm_window();
+    if (g_gameover_open)
+        draw_gameover_window();
+
     plat_flip_frame();
 }
 
@@ -644,6 +1252,16 @@ int game_init(const char *map_filename)
 
     if (map_registry_init(GAME_CFG) != 0)
         return -1;
+
+    /* скорость перемещения персонажей: config/main.cfg, секция {main},
+     * параметр move_delay — задержка одного шага пути в секундах */
+    config *mcfg = config_load(MAIN_CFG);
+    if (mcfg) {
+        g_move_delay = config_get_float(mcfg, "main", "move_delay", 0.15f);
+        config_free(mcfg);
+    }
+    if (g_move_delay <= 0.0f)
+        g_move_delay = 0.15f;
 
     /* тайлы загружаются с color key (черный фон тайловых листов прозрачен);
      * атлас HUD нужен для тайлов персонажей в окне описания */
@@ -703,8 +1321,18 @@ int game_init(const char *map_filename)
 
     game_count_units();
     g_turn = GAME_SIDE_PLAYER;            /* первый ход — игрок */
+    g_turn_timer = 0.0f;
+    g_move_active = 0;
+    g_move_mode = 0;
+    memset(g_steps, 0, sizeof(g_steps));
+    memset(g_steps_turn, 0, sizeof(g_steps_turn));
+    g_confirm_open = 0;
+    g_gameover_open = 0;
+    g_btn_confirm_ok = -1;
+    g_btn_confirm_cancel = -1;
+    g_btn_gameover_ok = -1;
 
-    /* сразу раскрыть туман войны вокруг юнитов обеих сторон */
+    /* сразу раскрыть туман войны и сбросить шаги юнитов обеих сторон */
     game_turn_begin(GAME_SIDE_PLAYER);
     game_turn_begin(GAME_SIDE_CPU);
 
@@ -725,9 +1353,38 @@ int game_init(const char *map_filename)
 
 void game_frame(float dt)
 {
-    game_handle_keys();
+    game_handle_keys();          /* модальные окна обрабатываются первыми */
     game_handle_mouse();
-    camera_update(&g_cam, dt);   /* WASD — перемещение камеры */
+
+    /* модальное окно "замораживает" игру: камера, анимация перемещения,
+     * ход компьютера и путь под курсором не обновляются до закрытия */
+    if (!dialog_open()) {
+        camera_update(&g_cam, dt);   /* WASD — перемещение камеры         */
+        movement_update(dt);         /* анимация хода персонажа по пути   */
+
+        /* ход компьютера: пауза, прототип ИИ (cpu_turn_think), проверка
+         * окончания партии и возврат хода игроку (сброс шагов и раскрытие
+         * тумана — game_turn_begin) */
+        if (g_turn == GAME_SIDE_CPU) {
+            g_turn_timer -= dt;
+            if (g_turn_timer <= 0.0f) {
+                cpu_turn_think();
+                /* перед возвратом инициативы игроку — проверка конца
+                 * игры (юниты могли погибнуть в ход компьютера) */
+                if (!side_alive(GAME_SIDE_PLAYER))
+                    game_over_show(0);   /* повстанцы победили          */
+                else if (!side_alive(GAME_SIDE_CPU))
+                    game_over_show(1);   /* игрок победил               */
+                else {
+                    g_turn = GAME_SIDE_PLAYER;
+                    game_turn_begin(GAME_SIDE_PLAYER);
+                }
+            }
+        }
+
+        hover_path_update();     /* путь под курсором (режим J)           */
+    }
+
     game_draw();
 }
 

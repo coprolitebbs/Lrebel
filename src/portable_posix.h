@@ -110,6 +110,11 @@ int plat_mouse_right_released(void);
 void plat_draw_rect_frame(int x, int y, int w, int h,
                           unsigned char r, unsigned char g, unsigned char b);
 
+/* Залитый прямоугольник заданным цветом — например, желтые квадратики
+ * пути персонажа в режиме перемещения (игра). */
+void plat_draw_rect_fill(int x, int y, int w, int h,
+                         unsigned char r, unsigned char g, unsigned char b);
+
 /* Мигающая рамка квадрата (выделение выбранного объекта в игре): рисуется
  * тем же цветом, что plat_draw_rect_frame, но только в те такты, когда
  * «включена» — мигание построено на платформенных часах, поэтому и в

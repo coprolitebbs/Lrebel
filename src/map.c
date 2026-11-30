@@ -155,6 +155,19 @@ int map_object_tile(int type, int dir)
     return -1;
 }
 
+int map_dir_from_delta(int dx, int dy)
+{
+    if (dx == 0 && dy == 0)
+        return -1;               /* смещения нет — направление не меняется */
+    if (dx == 0)
+        return dy < 0 ? OBJ_DIR_UP : OBJ_DIR_DOWN;
+    if (dy == 0)
+        return dx < 0 ? OBJ_DIR_LEFT : OBJ_DIR_RIGHT;
+    if (dx < 0)
+        return dy < 0 ? OBJ_DIR_LU : OBJ_DIR_LD;
+    return dy < 0 ? OBJ_DIR_RU : OBJ_DIR_RD;
+}
+
 int map_asset_tile(int index)
 {
     if (index < 0 || index >= g_assets)
@@ -869,26 +882,36 @@ void map_draw(const game_map *m, const camera *c, const plat_image *tiles,
         }
     }
 
-    /* объекты — всегда поверх всех слоев карты; в тумане войны не видны */
-    for (int i = 0; i < m->object_count; i++) {
-        const map_object *o = &m->objects[i];
-        int tile = map_object_tile(o->type, o->dir);
-        if (tile < 0)
-            continue;
-        int ocx = (int)floorf(o->x), ocy = (int)floorf(o->y);
-        if (ocx < 0 || ocy < 0 || ocx >= m->w || ocy >= m->h)
-            continue;
-        if (fog && !fog[ocy * m->w + ocx])
-            continue;
-        int sx = (int)((o->x - c->x) * tpx + cx);
-        int sy = (int)((o->y - c->y) * tpx + cy);
-        if (sx + tpi < 0 || sy + tpi < 0 || sx >= sw || sy >= sh)
-            continue;
-        plat_draw_image(tiles,
-                        (tile % MAP_TILES_PER_ROW) * MAP_TILE_PX,
-                        (tile / MAP_TILES_PER_ROW) * MAP_TILE_PX,
-                        MAP_TILE_PX, MAP_TILE_PX,
-                        sx, sy, tpi, tpi);
+    /* объекты — всегда поверх всех слоев карты; в тумане войны не видны.
+     * Порядок: сначала подбираемые предметы, потом персонажи (последними)
+     * — если персонаж встал на предмет, предмет не рисуется поверх него:
+     * видно персонажа, предмет остается лежать под ним. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < m->object_count; i++) {
+            const map_object *o = &m->objects[i];
+            /* персонажи — типы 0..2 (OBJ_TYPE_CHAR_FIRST..), предметы —
+             * остальные (OBJ_TYPE_WEAPON_FIRST и дальше) */
+            int is_char = o->type < OBJ_TYPE_WEAPON_FIRST;
+            if ((pass == 0) == is_char)
+                continue;            /* pass 0 — предметы, pass 1 — персонажи */
+            int tile = map_object_tile(o->type, o->dir);
+            if (tile < 0)
+                continue;
+            int ocx = (int)floorf(o->x), ocy = (int)floorf(o->y);
+            if (ocx < 0 || ocy < 0 || ocx >= m->w || ocy >= m->h)
+                continue;
+            if (fog && !fog[ocy * m->w + ocx])
+                continue;
+            int sx = (int)((o->x - c->x) * tpx + cx);
+            int sy = (int)((o->y - c->y) * tpx + cy);
+            if (sx + tpi < 0 || sy + tpi < 0 || sx >= sw || sy >= sh)
+                continue;
+            plat_draw_image(tiles,
+                            (tile % MAP_TILES_PER_ROW) * MAP_TILE_PX,
+                            (tile / MAP_TILES_PER_ROW) * MAP_TILE_PX,
+                            MAP_TILE_PX, MAP_TILE_PX,
+                            sx, sy, tpi, tpi);
+        }
     }
 
     /* невидимые блоки — только в редакторе: красная рамка поверх тайла */

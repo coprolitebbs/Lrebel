@@ -302,6 +302,16 @@ void plat_draw_rect_frame(int x, int y, int w, int h,
         SDL_RenderDrawRect(g_renderer, &inner);
 }
 
+void plat_draw_rect_fill(int x, int y, int w, int h,
+                         unsigned char r, unsigned char g, unsigned char b)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
+    SDL_Rect rect = { x, y, w, h };
+    SDL_RenderFillRect(g_renderer, &rect);
+}
+
 void plat_draw_blink_frame(int x, int y, int w, int h,
                            unsigned char r, unsigned char g, unsigned char b)
 {

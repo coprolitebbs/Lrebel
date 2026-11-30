@@ -20,7 +20,7 @@
  *
  * Сборка (из корня репозитория):
  *   cc -std=c99 -O2 -Wall -I<SDL2 inc> -I<x86 inc> -Isrc \
- *      tests/test_game_hud.c src/inventory.c src/inventory_ui.c \
+ *      tests/test_game_hud.c src/nav.c src/inventory.c src/inventory_ui.c \
  *      src/objects.c src/map.c src/font.c src/ui.c src/readconfig.c \
  *      src/utf8_win1251.c -o build/test_game_hud -l:libSDL2-2.0.so.0 -lm
  */
@@ -150,7 +150,9 @@ int main(void)
 {
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
 
-    /* --- тестовая карта 64x64 с поверхностью и юнитом игрока --- */
+    /* --- тестовая карта 64x64: юнит игрока в центре и юнит компьютера
+     *     в стороне (компьютер нужен, чтобы клик по кнопке "Завершить
+     *     ход" передавал ход, а не завершал партию победой игрока) --- */
     game_map tm;
     assert(map_init(&tm, 64, 64) == 0);
     for (int i = 0; i < 64 * 64; i++)
@@ -158,6 +160,8 @@ int main(void)
     /* юнит игрока ("Спецназ-9") в центре — камера стартует на нем */
     assert(map_object_add(&tm, OBJ_TYPE_CHAR_FIRST + CHAR_FACTION_SPETSNAZ,
                           30.0f, 30.0f, 0) >= 0);
+    assert(map_object_add(&tm, OBJ_TYPE_CHAR_FIRST + CHAR_FACTION_REBELS,
+                          45.0f, 45.0f, 0) >= 0);
     assert(map_save(&tm, TEST_MAP_PATH) == 0);
     map_free(&tm);
 
@@ -207,12 +211,13 @@ int main(void)
     assert(count_px(bx + 8, by + 10, bx + bw - 8, by + bh - 8, is_light)
            > 25);
 
-    printf("== 5. клик по кнопке ничего не делает и не снимает выбор ==\n");
+    printf("== 5. клик по кнопке не снимает выбор, ход переходит компьютеру ==\n");
     click_left(512, 384); /* юнит игрока в центре экрана (камера на нем) */
     assert(g_selected == 0);
     click_left(bx + bw / 2, by + bh / 2);
     assert(g_selected == 0);               /* выбор не снят кнопкой      */
     assert(g_quit == 0);
+    assert(g_gameover_open == 0);          /* партия не завершена        */
     assert(g_btn_end_turn >= 0 && g_btn_end_turn < ui_buttons_count);
     assert(ui_buttons[g_btn_end_turn].skin == UI_SKIN_HUD);
     assert(ui_buttons[g_btn_end_turn].pressed == 0); /* состояние сброшено */
