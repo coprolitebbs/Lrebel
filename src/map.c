@@ -742,6 +742,26 @@ int map_object_add(game_map *m, int type, float x, float y, int dir)
     return m->object_count - 1;
 }
 
+int map_object_add_item(game_map *m, int type, float x, float y)
+{
+    if (type < OBJ_TYPE_WEAPON_FIRST)
+        return -1;               /* предметом может быть только предмет  */
+    if (m->object_count >= MAP_OBJECTS_MAX)
+        return -1;
+    int cx = (int)floorf(x), cy = (int)floorf(y);
+    if (cx < 0 || cy < 0 || cx >= m->w || cy >= m->h)
+        return -1;
+    /* занятость ячейки НЕ проверяется: предметы складываются в одну
+     * ячейку и могут лежать под персонажем */
+    map_object *o = &m->objects[m->object_count++];
+    o->type = type;
+    o->x = x;
+    o->y = y;
+    o->dir = 0;
+    map_object_init_stats(o);
+    return m->object_count - 1;
+}
+
 int map_object_remove_index(game_map *m, int index)
 {
     if (!m || index < 0 || index >= m->object_count)

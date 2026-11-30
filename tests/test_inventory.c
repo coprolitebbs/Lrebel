@@ -127,6 +127,55 @@ int main(void)
     assert(inventory_add_item(&big, &ammo, NULL) == -1); /* больше нет места */
     assert(inventory_add_item(&big, &rifle, NULL) == -1); /* и под 1x3 тоже */
 
+    /* --- перенос между инвентарями (inventory_transfer) --- */
+    inventory src, dst;
+    inventory_init(&src);
+    inventory_init(&dst);
+    inventory_item *wpn = NULL, *bul = NULL;
+    assert(inventory_add_item(&src, &rifle, &wpn) == 0 && wpn);
+    wpn->ammo_loaded = 7;        /* перенос сохраняет состояние предмета */
+    assert(inventory_add_item(&src, &ammo, &bul) == 0 && bul);
+
+    /* не в ту же сетку, не по несуществующему предмету */
+    assert(inventory_transfer(&dst, NULL, &src, wpn, 0, 0, 0) == 0);
+    assert(inventory_transfer(&dst, NULL, &src, wpn, 0, 0, 0) == -1);
+    assert(inventory_transfer(&src, NULL, &src, bul, 0, 0, 0) == -1);
+
+    /* перенос с точной ячейкой: состояние (патроны) сохраняется,
+     * источник освобождается */
+    assert(inventory_used_count(&src) == 1);
+    assert(inventory_used_count(&dst) == 1);
+    assert(inventory_item_at(&dst, 0, 0) != NULL);
+    assert(inventory_item_at(&dst, 0, 1) != NULL); /* винтовка 1x3 */
+    assert(inventory_item_at(&dst, 0, 0)->ammo_loaded == 7);
+    assert(inventory_item_at(&src, 1, 0) == bul); /* 1x1 — рядом с винтовкой */
+    assert(inventory_item_at(&src, 0, 3) == NULL);
+    assert(inventory_item_index(&src, bul) == 1);
+    assert(inventory_item_index(&src, inventory_item_at(&dst, 0, 0)) == -1);
+
+    /* в занятую ячейку приемника перенос отменяется целиком */
+    assert(inventory_transfer(&dst, NULL, &src, bul, 0, 1, 0) == -1);
+    assert(inventory_item_at(&src, 1, 0) == bul);
+    assert(inventory_used_count(&src) == 1);
+
+    /* transfer_find: первое свободное место, поворот при необходимости */
+    inventory_item *moved = NULL;
+    int tc, tr, trot;
+    assert(inventory_transfer_find(&dst, &moved, &src, bul,
+                                   &tc, &tr, &trot) == 0 && moved);
+    assert(inventory_used_count(&src) == 0);
+    assert(inventory_used_count(&dst) == 2);
+    /* боеприпас 1x1 лег на первое свободное место приемника */
+    assert(inventory_item_at(&dst, tc, tr) == moved);
+    assert(moved->count == 20);
+
+    /* в полном приемнике места нет — предмет остается в источнике */
+    inventory_item *full_slot = NULL;
+    assert(inventory_transfer_find(&big, &full_slot, &dst, moved,
+                                   NULL, NULL, NULL) == -1);
+    assert(inventory_used_count(&dst) == 2);
+    assert(inventory_used_count(&big) == INVENTORY_ITEMS_MAX);
+
     printf("test_inventory: все проверки пройдены\n");
     return 0;
 }

@@ -182,6 +182,78 @@ int inventory_move(inventory *inv, inventory_item *it,
     return -1;
 }
 
+/* Перенос предмета в другой инвентарь: слот приемника уже найден, все
+ * проверки сделаны вызывающими inventory_transfer / inventory_transfer_find. */
+static void transfer_commit(inventory *dst, inventory_item **out,
+                            inventory *src, inventory_item *it,
+                            int col, int row, int rotated)
+{
+    /* свободный слот в items_arr приемника (записи не перемещаются) */
+    inventory_item *slot = NULL;
+    for (int i = 0; i < INVENTORY_ITEMS_MAX; i++)
+        if (!dst->items_arr[i].proto) {
+            slot = &dst->items_arr[i];
+            break;
+        }
+
+    *slot = *it;                 /* перенос сохраняет count/ammo_loaded    */
+    slot->rotated = rotated;
+    int sx, sy;
+    inventory_item_size(slot, &sx, &sy);
+    link_cells(dst, slot, col, row, sx, sy);
+
+    inventory_remove(src, it);   /* ячейки источника и слот освобождаются  */
+    if (out)
+        *out = slot;
+}
+
+int inventory_transfer(inventory *dst, inventory_item **out,
+                       inventory *src, inventory_item *it,
+                       int col, int row, int rotated)
+{
+    if (!dst || !src || dst == src || !it || !it->proto)
+        return -1;
+
+    int save_rot = it->rotated;
+    it->rotated = rotated;
+    int sx, sy;
+    inventory_item_size(it, &sx, &sy);
+    if (!inventory_fits(dst, col, row, sx, sy, NULL)) {
+        it->rotated = save_rot;  /* не помещается — предмет не трогаем     */
+        return -1;
+    }
+    transfer_commit(dst, out, src, it, col, row, rotated);
+    return 0;
+}
+
+int inventory_transfer_find(inventory *dst, inventory_item **out,
+                            inventory *src, inventory_item *it,
+                            int *col, int *row, int *rotated)
+{
+    if (!dst || !src || dst == src || !it || !it->proto)
+        return -1;
+
+    int save_rot = it->rotated;
+    for (int pass = 0; pass < 2; pass++) {
+        int rot = (pass == 0) ? save_rot : (save_rot ? 0 : 1);
+        int sx, sy;
+        it->rotated = rot;
+        inventory_item_size(it, &sx, &sy);
+        int c, r;
+        if (inventory_find_space(dst, sx, sy, &c, &r) == 0) {
+            transfer_commit(dst, out, src, it, c, r, rot);
+            if (col) *col = c;
+            if (row) *row = r;
+            if (rotated) *rotated = rot;
+            return 0;
+        }
+        if (sx == sy)
+            break;               /* квадратный — поворот места не меняет   */
+    }
+    it->rotated = save_rot;      /* места нет — предмет не трогаем         */
+    return -1;
+}
+
 void inventory_unlink(inventory *inv, inventory_item *it)
 {
     if (!inv || !it)
@@ -210,4 +282,14 @@ float inventory_weight_kg(const inventory *inv)
             kg += it->proto->weight_kg * (float)it->count;
     }
     return kg;
+}
+
+int inventory_item_index(const inventory *inv, const inventory_item *it)
+{
+    if (!inv || !it)
+        return -1;
+    int idx = (int)(it - inv->items_arr);
+    if (idx < 0 || idx >= INVENTORY_ITEMS_MAX)
+        return -1;
+    return idx;
 }

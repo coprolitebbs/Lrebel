@@ -103,6 +103,27 @@ int  inventory_move(inventory *inv, inventory_item *it,
  * мышью); ссылка selected_weapon сохраняется. */
 void inventory_unlink(inventory *inv, inventory_item *it);
 
+/* Перенос предмета из одного инвентаря в другой (подбор и выбрасывание
+ * предметов в основной игре): запись предмета пересоздается в items_arr
+ * приемника (указатели на предметы источника становятся недействитель-
+ * ными только для переносимого предмета), ячейки источника освобождаются,
+ * ячейки приемника занимаются. Предмет кладется в ячейку (col, row) с
+ * углом поворота rotated; если габариты там не помещаются — перенос
+ * отменяется целиком (предмет остается в источнике на своем месте).
+ * 0 при успехе; созданная запись возвращается в *out (если out != NULL). */
+int  inventory_transfer(inventory *dst, inventory_item **out,
+                        inventory *src, inventory_item *it,
+                        int col, int row, int rotated);
+
+/* То же с поиском первого свободного места под габариты предмета (сверху
+ * вниз, слева направо); сначала пробуется текущий угол поворота, при
+ * неудаче — поперечный. Найденные ячейка и угол возвращаются в *col,
+ * *row, *rotated (если не NULL). -1 — в приемнике нет места ни в одном
+ * из двух углов (предмет остается в источнике без изменений). */
+int  inventory_transfer_find(inventory *dst, inventory_item **out,
+                             inventory *src, inventory_item *it,
+                             int *col, int *row, int *rotated);
+
 /* Удаляет предмет из инвентаря совсем (слот items_arr освобождается,
  * ссылка основного оружия сбрасывается, если указывала на предмет). */
 void inventory_remove(inventory *inv, inventory_item *it);
@@ -111,5 +132,12 @@ void inventory_remove(inventory *inv, inventory_item *it);
  * (weight_kg), умноженных на количество в стопке; используется для
  * расчета числа шагов за игровой ход (objects_char_steps). */
 float inventory_weight_kg(const inventory *inv);
+
+/* Индекс записи предмета в items_arr (0..INVENTORY_ITEMS_MAX-1) или -1.
+ * Записи items_arr никогда не перемещаются, поэтому индекс служит
+ * стабильным ключом предмета (параллельные массивы данных вокруг
+ * инвентаря — например, соответствие "предмет на земле -> объект карты"
+ * в игре — можно строить по нему). */
+int  inventory_item_index(const inventory *inv, const inventory_item *it);
 
 #endif /* INVENTORY_H */

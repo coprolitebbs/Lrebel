@@ -639,7 +639,9 @@ static void editor_handle_keys(void)
             } else {
                 inventory *inv = map_object_inventory(&g_map, g_selected);
                 if (inv)
-                    inventory_ui_open(inv, g_hudimg, 0, 0,
+                    /* в редакторе сетки "Предметы на земле" нет
+                     * (ground == NULL — окно только с инвентарем) */
+                    inventory_ui_open(inv, NULL, g_hudimg, 0, 0,
                                       plat_screen_width() / 2,
                                       plat_screen_height());
             }

@@ -581,7 +581,9 @@ static void info_open(void)
 
 /* Выбор объекта в ячейке под курсором; выбирается только то, что раскрыто
  * из тумана войны игрока. Клик по пустой или не раскрытой ячейке снимает
- * выбор. */
+ * выбор. Персонаж имеет приоритет над подбираемыми предметами: если в
+ * ячейке и персонаж, и предметы (персонаж встал на предмет), выбирается
+ * персонаж — он "перекрывает" предметы и на карте рисуется последним. */
 static void game_select_at(int mx, int my)
 {
     float wx, wy;
@@ -592,13 +594,19 @@ static void game_select_at(int mx, int my)
         return;
     if (!g_fog[GAME_SIDE_PLAYER][cy * g_map.w + cx])
         return;                  /* в тумане войны ничего не выбирается */
+    int item = -1;               /* первый предмет в ячейке (запасной)  */
     for (int i = 0; i < g_map.object_count; i++) {
         const map_object *o = &g_map.objects[i];
-        if ((int)floorf(o->x) == cx && (int)floorf(o->y) == cy) {
-            g_selected = i;
+        if ((int)floorf(o->x) != cx || (int)floorf(o->y) != cy)
+            continue;
+        if (is_unit_type(o->type)) {
+            g_selected = i;      /* персонаж — приоритет выбора         */
             return;
         }
+        if (item < 0)
+            item = i;            /* предмет запоминается на второй круг */
     }
+    g_selected = item;           /* персонажей нет — выбираем предмет   */
 }
 
 /* ----------------------------------- режим перемещения персонажа (J) */
@@ -765,6 +773,124 @@ static void movement_update(float dt)
                             g_move_from_y) * t;
 }
 
+/* -------------------------------- окно инвентаря и предметы на земле --- */
+
+/* Сетка "Предметы на земле" в окне инвентаря: содержимое ячейки карты,
+ * в которой стоит выбранный юнит. Заполняется из объектов карты при
+ * открытии окна (ground_inventory_build); при закрытии (game_inventory_
+ * close) предметы из сетки синхронизируются обратно в карту: убранные
+ * игроком в инвентарь исчезают с земли, выброшенные из инвентаря на
+ * сетку земли добавляются в общий список объектов карты. Пока окно
+ * открыто, игра модальна по мыши, поэтому карта в это время не меняется.
+ * Состояние предмета (количество в стопке, патроны) у предметов на
+ * карте не хранится — при подборе оно берется из описания прототипа
+ * (config/objects.cfg), как и раньше. */
+static inventory g_ground_inv;
+static int g_ground_unit = -1;   /* индекс юнита, чья ячейка открыта     */
+
+/* Заполнение сетки "Предметы на земле" из объектов карты: все подбирае-
+ * мые предметы (не персонажи), лежащие в ячейке юнита unit. */
+static void ground_inventory_build(int unit)
+{
+    inventory_init(&g_ground_inv);
+    g_ground_unit = -1;
+    if (unit < 0 || unit >= g_map.object_count)
+        return;
+    const map_object *u = &g_map.objects[unit];
+    int cx = (int)floorf(u->x), cy = (int)floorf(u->y);
+    for (int i = 0; i < g_map.object_count; i++) {
+        const map_object *o = &g_map.objects[i];
+        if (i == unit || is_unit_type(o->type))
+            continue;            /* сам юнит и другие персонажи          */
+        if ((int)floorf(o->x) != cx || (int)floorf(o->y) != cy)
+            continue;            /* предмет лежит не в ячейке юнита      */
+        const game_object_desc *d =
+            objects_desc(o->type - OBJ_TYPE_WEAPON_FIRST);
+        if (d)
+            inventory_add_item(&g_ground_inv, d, NULL);
+    }
+    g_ground_unit = unit;
+}
+
+/* Синхронизация сетки "Предметы на земле" с картой (при закрытии окна
+ * инвентаря): из ячейки юнита удаляются все прежние предметы и
+ * выкладываются предметы, оставшиеся в сетке (состав сетки менялся
+ * перетаскиванием). */
+static void ground_inventory_sync(void)
+{
+    if (g_ground_unit < 0 || g_ground_unit >= g_map.object_count) {
+        inventory_init(&g_ground_inv);
+        g_ground_unit = -1;
+        return;
+    }
+    const map_object *u = &g_map.objects[g_ground_unit];
+    int cx = (int)floorf(u->x), cy = (int)floorf(u->y);
+    float ux = u->x, uy = u->y;  /* координаты юнита не меняются, пока
+                                  * окно открыто; сохранены заранее:
+                                  * удаления объектов ниже сдвигают
+                                  * массив, и указатель u устареет     */
+
+    /* удаление прежних предметов ячейки (индексы после удаления
+     * сдвигаются — ячейка i проверяется повторно) */
+    for (int i = 0; i < g_map.object_count;) {
+        const map_object *o = &g_map.objects[i];
+        if (!is_unit_type(o->type) &&
+            (int)floorf(o->x) == cx && (int)floorf(o->y) == cy) {
+            map_object_remove_index(&g_map, i);
+            continue;
+        }
+        i++;
+    }
+
+    /* выкладывание содержимого сетки обратно на карту */
+    const game_object_desc *base = objects_desc(0);
+    for (int k = 0; k < INVENTORY_ITEMS_MAX; k++) {
+        const inventory_item *it = &g_ground_inv.items_arr[k];
+        if (!it->proto)
+            continue;
+        int type = OBJ_TYPE_WEAPON_FIRST;
+        if (base && it->proto >= base)
+            type += (int)(it->proto - base);
+        if (!base || it->proto < base || type < OBJ_TYPE_WEAPON_FIRST ||
+            map_object_add_item(&g_map, type, ux, uy) < 0)
+            fprintf(stderr, "game: предмет '%s' не возвращен на карту "
+                            "(нет места в списке объектов)\n",
+                    it->proto->name);
+    }
+    inventory_init(&g_ground_inv);
+    g_ground_unit = -1;
+}
+
+/* Закрытие окна инвентаря с синхронизацией предметов на земле.
+ * Синхронизация удаляет и заново добавляет предметы в общий список
+ * объектов карты — индексы объектов (включая индекс выбранного юнита
+ * g_selected) смещаются; юнит переищется по его ячейке. */
+static void game_inventory_close(void)
+{
+    if (!inventory_ui_is_open())
+        return;
+    float ux = 0.0f, uy = 0.0f;
+    int had_sel = (g_selected >= 0 && g_selected < g_map.object_count);
+    if (had_sel) {
+        ux = g_map.objects[g_selected].x;
+        uy = g_map.objects[g_selected].y;
+    }
+    inventory_ui_close();
+    ground_inventory_sync();
+    if (had_sel) {
+        int cx = (int)floorf(ux), cy = (int)floorf(uy);
+        g_selected = -1;
+        for (int i = 0; i < g_map.object_count; i++) {
+            const map_object *o = &g_map.objects[i];
+            if (is_unit_type(o->type) &&
+                (int)floorf(o->x) == cx && (int)floorf(o->y) == cy) {
+                g_selected = i;
+                break;
+            }
+        }
+    }
+}
+
 /* ------------------------------------------------------------- ввод */
 
 static void game_handle_keys(void)
@@ -798,8 +924,10 @@ static void game_handle_keys(void)
     }
 
     if (key == 'i' || key == 'I') {
-        /* окно инвентаря юнита игрока в левой половине окна: открывается
-         * по "I", закрывается повторным нажатием; инвентарь загружается
+        /* окно инвентаря юнита игрока на весь экран: слева сетка
+         * инвентаря со слотом основного оружия, справа — "Предметы на
+         * земле" (лежат в той же ячейке, что и юнит); открывается по
+         * "I", закрывается повторным нажатием; инвентарь загружается
          * из файла карты (настраивается в редакторе) */
         if (g_selected >= 0 && g_selected < g_map.object_count) {
             const map_object *o = &g_map.objects[g_selected];
@@ -807,12 +935,15 @@ static void game_handle_keys(void)
                 unit_side(o->type) == GAME_SIDE_PLAYER) {
                 inventory *inv = map_object_inventory(&g_map, g_selected);
                 if (inv) {
-                    if (inventory_ui_is_open())
-                        inventory_ui_close();
-                    else
-                        inventory_ui_open(inv, g_hudimg, 0, 0,
-                                          plat_screen_width() / 2,
+                    if (inventory_ui_is_open()) {
+                        game_inventory_close();
+                    } else {
+                        ground_inventory_build(g_selected);
+                        inventory_ui_open(inv, &g_ground_inv, g_hudimg,
+                                          0, 0,
+                                          plat_screen_width(),
                                           plat_screen_height());
+                    }
                 }
             }
         }
@@ -848,7 +979,7 @@ static void game_handle_keys(void)
     }
     if (key == GAME_KEY_ESC) {
         if (inventory_ui_is_open())
-            inventory_ui_close(); /* первый ESC закрывает инвентарь      */
+            game_inventory_close(); /* первый ESC закрывает инвентарь   */
         else if (g_info_open)
             info_close();         /* второй — окно описания             */
         else if (g_move_mode) {
@@ -914,7 +1045,7 @@ static void game_handle_mouse(void)
     if (g_selected < 0)
         info_close();        /* выбор снят — окно описания закрывается */
     else if (g_selected != sel_old) {
-        inventory_ui_close(); /* выбор сменился — инвентарь закрывается */
+        game_inventory_close(); /* выбор сменился — инвентарь закрывается */
         /* путь под курсором был посчитан для прежнего юнита */
         g_hover_computed = 0;
         g_hover_path.step_count = 0;
@@ -1331,6 +1462,8 @@ int game_init(const char *map_filename)
     g_btn_confirm_ok = -1;
     g_btn_confirm_cancel = -1;
     g_btn_gameover_ok = -1;
+    inventory_init(&g_ground_inv);   /* сетка "Предметы на земле"      */
+    g_ground_unit = -1;
 
     /* сразу раскрыть туман войны и сбросить шаги юнитов обеих сторон */
     game_turn_begin(GAME_SIDE_PLAYER);
