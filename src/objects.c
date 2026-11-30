@@ -172,6 +172,41 @@ static void load_objects(const config *cfg)
         if (o->weight_kg < 0.0f)
             o->weight_kg = 0.0f;
 
+        /* стоимость операций с оружием в шагах: дефолт по категории
+         * (весу) — пистолеты 3/4/2, винтовки 4/5/3, тяжелое 6/7/5
+         * (навскидку/прицельно/перезарядка); ключи конфига
+         * steps_quick_shot/steps_aimed_shot/steps_reload переопределяют */
+        int quick = OBJECT_WEAPON_STEPS_RIFLE_QUICK;
+        int aimed = OBJECT_WEAPON_STEPS_RIFLE_AIMED;
+        int rel   = OBJECT_WEAPON_STEPS_RIFLE_RELOAD;
+        if (o->cls == OBJ_CLASS_WEAPON) {
+            if (o->weight_kg < 3.0f) {
+                quick = OBJECT_WEAPON_STEPS_PISTOL_QUICK;
+                aimed = OBJECT_WEAPON_STEPS_PISTOL_AIMED;
+                rel   = OBJECT_WEAPON_STEPS_PISTOL_RELOAD;
+            } else if (o->weight_kg >= OBJECT_WEAPON_HEAVY_KG) {
+                quick = OBJECT_WEAPON_STEPS_HEAVY_QUICK;
+                aimed = OBJECT_WEAPON_STEPS_HEAVY_AIMED;
+                rel   = OBJECT_WEAPON_STEPS_HEAVY_RELOAD;
+            }
+            o->steps_quick_shot = config_get_int(cfg, sect,
+                                                 "steps_quick_shot", quick);
+            o->steps_aimed_shot = config_get_int(cfg, sect,
+                                                 "steps_aimed_shot", aimed);
+            o->steps_reload = config_get_int(cfg, sect,
+                                             "steps_reload", rel);
+            if (o->steps_quick_shot < 0)
+                o->steps_quick_shot = quick;
+            if (o->steps_aimed_shot < 0)
+                o->steps_aimed_shot = aimed;
+            if (o->steps_reload < 0)
+                o->steps_reload = rel;
+        } else {
+            o->steps_quick_shot = 0;
+            o->steps_aimed_shot = 0;
+            o->steps_reload = 0;
+        }
+
         /* линейные размеры предмета в инвентаре (в клетках) */
         default_inv_size(o, &o->inventory_size_x, &o->inventory_size_y);
         o->inventory_size_x =
@@ -463,6 +498,29 @@ int objects_char_steps(const map_char_stats *st, float weight_kg)
     float steps = (float)st->speed * (0.5f + (float)st->endurance / 200.0f)
                   - weight_kg / 10.0f;
     int s = (int)(steps + 0.5f);
+    if (s < 1)
+        s = 1;
+    return s;
+}
+
+int objects_action_steps(const map_char_stats *st, int base_steps)
+{
+    /* Механика Rebel Star (DOS): стоимость действий с оружием (выстрел
+     * навскидку, прицельный выстрел, перезарядка) зависит от бойца —
+     * чем выше Скорость (реакция), тем быстрее он действует, а низкая
+     * Мораль заставляет суетиться и тратить больше времени. База —
+     * стоимость для эталонного бойца (Скорость 50, Мораль 50 — середины
+     * диапазонов Rebel Star DOS):
+     *   поправка Скорости: множитель 1.5 (0) .. 0.5 (100), 1.0 при 50;
+     *   поправка Морали:   множитель 1.25 (0) .. 0.75 (100), 1.0 при 50.
+     * Результат округляется до целого, минимум 1 шаг. */
+    if (base_steps <= 0)
+        return 0;
+    if (!st)
+        return base_steps;
+    float k_speed = 1.5f - (float)st->speed / 100.0f;
+    float k_morale = 1.25f - (float)st->morale / 200.0f;
+    int s = (int)((float)base_steps * k_speed * k_morale + 0.5f);
     if (s < 1)
         s = 1;
     return s;

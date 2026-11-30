@@ -108,6 +108,25 @@ static int g_btn_gameover_ok = -1;
  * рисуется путь желтыми квадратиками; ЛКМ проводит персонажа по пути. */
 static int g_move_mode = 0;
 
+/* --------------------------------- режимы стрельбы (клавиши N и B) --- */
+
+/* Режим стрельбы выбранного персонажа: 0 — нет, 1 — стрельба навскидку
+ * (клавиша N), 2 — прицельная стрельба (клавиша B). Режимы
+ * взаимоисключимы: включение стрельбы выключает режим перемещения
+ * (и наоборот); курсор на карте меняется на красный прицел
+ * ({target_marker} img/windows.png, ui_marker_draw UI_MARKER_TARGET).
+ * Стоимость выстрела для конкретного персонажа — objects_action_steps
+ * (Скорость уменьшает, низкая Мораль увеличивает) от базовой стоимости
+ * оружия (steps_quick_shot/steps_aimed_shot config/objects.cfg).
+ * Сам выстрел (выбор цели, попадание) — следующий этап; пока режим
+ * включает прицел и показывает стоимость. */
+enum {
+    SHOOT_MODE_NONE = 0,
+    SHOOT_MODE_SNAP,   /* выстрел навскидку (N)      */
+    SHOOT_MODE_AIMED   /* прицельная стрельба (B)    */
+};
+static int g_shoot_mode = SHOOT_MODE_NONE;
+
 /* Путь под курсором мыши (пересчитывается при смене ячейки курсора):
  * длина не больше остатка шагов выбранного персонажа. */
 static nav_path g_hover_path;
@@ -152,6 +171,12 @@ static char g_txt_class[OBJ_CLASS_COUNT][32]; /* "Тип: оружие" и т.п
 static char g_txt_btn_close[16];    /* глиф-крестик окна описания          */
 static char g_txt_btn_end_turn[32]; /* надпись кнопки "Завершить ход"      */
 static char g_fmt_steps_left[80];   /* "Осталось шагов: %d"                */
+static char g_fmt_mode_move[48];    /* "Режим: перемещение"                */
+static char g_fmt_mode_snap[64];    /* "Режим: навскидку (%d шагов)"       */
+static char g_fmt_mode_aim[64];     /* "Режим: прицельно (%d шагов)"       */
+static char g_fmt_snap_cost[64];    /* "Навскидку: %d шагов"               */
+static char g_fmt_aim_cost[64];     /* "Прицельно: %d шагов"               */
+static char g_fmt_reload_steps[64]; /* "Перезарядка: %d шагов"             */
 static char g_txt_confirm[48];      /* "Действительно завершить ход?"      */
 static char g_txt_btn_ok[16];       /* надпись кнопки "Ок"                 */
 static char g_txt_btn_cancel[16];   /* надпись кнопки "Отмена"             */
@@ -166,8 +191,8 @@ static void init_strings(void)
     utf8_to_win1251("Юниты: игрок %d | компьютер %d",
                     g_fmt_units, sizeof(g_fmt_units));
     utf8_to_win1251("Выбран: %s", g_fmt_selected, sizeof(g_fmt_selected));
-    utf8_to_win1251("WASD камера | ЛКМ выбор | J перемещение | I инвентарь "
-                    "| P описание | SPACE конец хода | ESC меню",
+    utf8_to_win1251("WASD камера | ЛКМ выбор | J ходьба | N/B стрельба "
+                    "| I инвентарь | P описание | SPACE конец хода | ESC меню",
                     g_txt_hint, sizeof(g_txt_hint));
     utf8_to_win1251("Управление: %s", g_fmt_ctrl, sizeof(g_fmt_ctrl));
     utf8_to_win1251("Дальность видимости: %d", g_fmt_vis, sizeof(g_fmt_vis));
@@ -187,6 +212,18 @@ static void init_strings(void)
     utf8_to_win1251("Шагов за ход: %d", g_fmt_steps, sizeof(g_fmt_steps));
     utf8_to_win1251("Осталось шагов: %d", g_fmt_steps_left,
                     sizeof(g_fmt_steps_left));
+    utf8_to_win1251("Режим: перемещение", g_fmt_mode_move,
+                    sizeof(g_fmt_mode_move));
+    utf8_to_win1251("Режим: навскидку (%d шагов)", g_fmt_mode_snap,
+                    sizeof(g_fmt_mode_snap));
+    utf8_to_win1251("Режим: прицельно (%d шагов)", g_fmt_mode_aim,
+                    sizeof(g_fmt_mode_aim));
+    utf8_to_win1251("Навскидку: %d шагов", g_fmt_snap_cost,
+                    sizeof(g_fmt_snap_cost));
+    utf8_to_win1251("Прицельно: %d шагов", g_fmt_aim_cost,
+                    sizeof(g_fmt_aim_cost));
+    utf8_to_win1251("Перезарядка: %d шагов", g_fmt_reload_steps,
+                    sizeof(g_fmt_reload_steps));
     utf8_to_win1251("Командир: %s", g_fmt_commander, sizeof(g_fmt_commander));
     utf8_to_win1251("да", g_txt_yes, sizeof(g_txt_yes));
     utf8_to_win1251("нет", g_txt_no, sizeof(g_txt_no));
@@ -297,9 +334,11 @@ static void game_turn_begin(int side)
         g_steps_turn[i] = g_steps[i]; /* юнит еще не делал ходов в ходу */
     }
     if (side == GAME_SIDE_PLAYER) {
-        /* новый ход игрока: режим перемещения сброшен, путь под курсором
-         * устарел (пересчитается после включения режима клавишей J) */
+        /* новый ход игрока: режимы перемещения и стрельбы сброшены,
+         * путь под курсором устарел (пересчитается после включения
+         * режима клавишей J) */
         g_move_mode = 0;
+        g_shoot_mode = SHOOT_MODE_NONE;
         g_hover_computed = 0;
         g_hover_path.step_count = 0;
     }
@@ -310,6 +349,8 @@ static void game_turn_begin(int side)
 static void hud_add_end_turn_button(void); /* кнопка HUD (раздел HUD)     */
 static void end_turn_to_cpu(void);         /* передача хода компьютеру    */
 static void cb_gameover_ok(void);          /* кнопка "Ок" окна результата */
+static void move_mode_off(void);           /* выключение режима J         */
+static void shoot_mode_off(void);          /* выключение режимов N/B      */
 
 /* Живые юниты стороны (здоровье больше 0; трупы не считаются). Использу-
  * ется для проверки окончания партии перед переходом инициативы хода. */
@@ -448,9 +489,8 @@ static void game_over_show(int win)
 {
     g_gameover_open = 1;
     g_gameover_win = win ? 1 : 0;
-    g_move_mode = 0;
-    g_hover_computed = 0;
-    g_hover_path.step_count = 0;
+    move_mode_off();
+    shoot_mode_off();
     ui_buttons_clear();
     g_btn_end_turn = -1;
     g_btn_confirm_ok = -1;
@@ -476,7 +516,8 @@ static void end_turn_to_cpu(void)
         return;          /* завершить ход можно только в свой ход,
                           * когда персонаж не идет по пути и не открыто
                           * модальное окно */
-    g_move_mode = 0;     /* режим перемещения завершившего ход игрока */
+    g_move_mode = 0;     /* режимы завершившего ход игрока */
+    g_shoot_mode = SHOOT_MODE_NONE;
     g_hover_computed = 0;
     g_hover_path.step_count = 0;
 
@@ -637,6 +678,57 @@ static int move_char_selected(void)
         return 0;
     const map_object *o = &g_map.objects[g_selected];
     return is_unit_type(o->type) && unit_side(o->type) == GAME_SIDE_PLAYER;
+}
+
+/* ------------------------------ режимы стрельбы (N/B) ---------------- */
+
+/* Выключить режим перемещения (путь под курсором сбрасывается). */
+static void move_mode_off(void)
+{
+    g_move_mode = 0;
+    g_hover_computed = 0;
+    g_hover_path.step_count = 0;
+}
+
+/* Выключить режим стрельбы. */
+static void shoot_mode_off(void)
+{
+    g_shoot_mode = SHOOT_MODE_NONE;
+}
+
+/* Выбранное основное оружие юнита (или NULL): без него стрельба
+ * невозможна — режимы N/B не включаются. */
+static const game_object_desc *selected_weapon_desc(void)
+{
+    if (!move_char_selected())
+        return NULL;
+    inventory *inv = map_object_inventory(&g_map, g_selected);
+    if (!inv || !inv->selected_weapon || !inv->selected_weapon->proto ||
+        inv->selected_weapon->proto->cls != OBJ_CLASS_WEAPON)
+        return NULL;
+    return inv->selected_weapon->proto;
+}
+
+/* Базовая стоимость текущего режима стрельбы (шагов): навскидку —
+ * steps_quick_shot, прицельно — steps_aimed_shot из описания оружия. */
+static int shoot_mode_base_cost(int mode)
+{
+    const game_object_desc *wd = selected_weapon_desc();
+    if (!wd)
+        return 0;
+    return mode == SHOOT_MODE_SNAP ? wd->steps_quick_shot
+                                   : wd->steps_aimed_shot;
+}
+
+/* Реальная стоимость выстрела для выбранного персонажа (шагов):
+ * objects_action_steps — Скорость уменьшает, низкая Мораль увеличивает
+ * базовую стоимость оружия. */
+static int shoot_mode_cost(int mode)
+{
+    if (!move_char_selected())
+        return 0;
+    return objects_action_steps(&g_map.objects[g_selected].stats,
+                                shoot_mode_base_cost(mode));
 }
 
 /* Пересчет пути под курсором мыши в режиме перемещения: от ячейки
@@ -891,6 +983,33 @@ static void game_inventory_close(void)
     }
 }
 
+/* -------------------------------------- подбор предметов за шаг ------- */
+
+/* Хук inventory_ui: разрешен ли подбор предмета с земли (шаги остались).
+ * Подбор стоит ровно 1 шаг (перед переносом в инвентарь); на нуле шагов
+ * подбор запрещен — inventory_ui вернет предмет на землю и покажет
+ * сообщение внизу окна ("Нет шагов: предмет не поднят"). */
+static int can_pickup_item(void)
+{
+    if (g_turn != GAME_SIDE_PLAYER || dialog_open() ||
+        !move_char_selected())
+        return 0;
+    return g_steps[g_selected] > 0;
+}
+
+/* Хук inventory_ui: предмет подобран — списываем 1 шаг и обновляем
+ * надпись внизу окна инвентаря ("Осталось шагов: N"). */
+static void on_item_picked(void)
+{
+    if (!move_char_selected())
+        return;
+    if (g_steps[g_selected] > 0)
+        g_steps[g_selected]--;
+    char buf[64];
+    snprintf(buf, sizeof(buf), g_fmt_steps_left, g_steps[g_selected]);
+    inventory_ui_set_message(buf);
+}
+
 /* ------------------------------------------------------------- ввод */
 
 static void game_handle_keys(void)
@@ -926,9 +1045,11 @@ static void game_handle_keys(void)
     if (key == 'i' || key == 'I') {
         /* окно инвентаря юнита игрока на весь экран: слева сетка
          * инвентаря со слотом основного оружия, справа — "Предметы на
-         * земле" (лежат в той же ячейке, что и юнит); открывается по
-         * "I", закрывается повторным нажатием; инвентарь загружается
-         * из файла карты (настраивается в редакторе) */
+         * земле" (лежат в той же ячейке, что и юнит); подбор предмета
+         * тратит 1 шаг (внизу окна — остаток шагов, при нуле подбор
+         * запрещен); открывается по "I", закрывается повторным
+         * нажатием; инвентарь загружается из файла карты (настраивается
+         * в редакторе) */
         if (g_selected >= 0 && g_selected < g_map.object_count) {
             const map_object *o = &g_map.objects[g_selected];
             if (is_unit_type(o->type) &&
@@ -943,6 +1064,10 @@ static void game_handle_keys(void)
                                           0, 0,
                                           plat_screen_width(),
                                           plat_screen_height());
+                        char buf[64];
+                        snprintf(buf, sizeof(buf), g_fmt_steps_left,
+                                 g_steps[g_selected]);
+                        inventory_ui_set_message(buf);
                     }
                 }
             }
@@ -962,18 +1087,36 @@ static void game_handle_keys(void)
     }
     if (key == 'j' || key == 'J') {
         /* режим перемещения выбранного персонажа: включается и выключается
-         * повторным нажатием; включается в ход игрока для выбранного юнита
-         * игрока (пока открыты окна описания/инвентаря — только закрытие);
-         * выключение доступно всегда, чтобы не блокировать управление */
+         * повторным нажатием; включение выключает режим стрельбы;
+         * включается в ход игрока для выбранного юнита игрока (пока
+         * открыты окна описания/инвентаря — только закрытие); выключение
+         * доступно всегда, чтобы не блокировать управление */
         if (g_move_mode) {
-            g_move_mode = 0;
-            g_hover_computed = 0;
-            g_hover_path.step_count = 0;
+            move_mode_off();
         } else if (!g_info_open && !inventory_ui_is_open() &&
                    move_char_selected()) {
+            shoot_mode_off();
             g_move_mode = 1;
             g_hover_computed = 0;       /* путь пересчитается заново    */
             g_hover_path.step_count = 0;
+        }
+        return;
+    }
+    if (key == 'n' || key == 'N' || key == 'b' || key == 'B') {
+        /* режимы стрельбы выбранного персонажа: N — стрельба навскидку,
+         * B — прицельная стрельба; включаются и выключаются повторным
+         * нажатием, взаимоисключимы друг с другом и с режимом
+         * перемещения; включение требует выбранного основного оружия
+         * (курсор на карте при этом меняется на красный прицел,
+         * стоимость выстрела показывается в панели HUD) */
+        int want = (key == 'n' || key == 'N') ? SHOOT_MODE_SNAP
+                                              : SHOOT_MODE_AIMED;
+        if (g_shoot_mode == want) {
+            shoot_mode_off();
+        } else if (!g_info_open && !inventory_ui_is_open() &&
+                   move_char_selected() && selected_weapon_desc()) {
+            move_mode_off();
+            g_shoot_mode = want;
         }
         return;
     }
@@ -982,11 +1125,11 @@ static void game_handle_keys(void)
             game_inventory_close(); /* первый ESC закрывает инвентарь   */
         else if (g_info_open)
             info_close();         /* второй — окно описания             */
-        else if (g_move_mode) {
-            g_move_mode = 0;      /* четвертый — режим перемещения      */
-            g_hover_computed = 0;
-            g_hover_path.step_count = 0;
-        } else
+        else if (g_move_mode)
+            move_mode_off();      /* четвертый — режим перемещения      */
+        else if (g_shoot_mode != SHOOT_MODE_NONE)
+            shoot_mode_off();     /* пятый — режим стрельбы             */
+        else
             g_quit = 1;           /* иначе — выход в главное меню       */
     }
 }
@@ -1041,6 +1184,12 @@ static void game_handle_mouse(void)
         return;
     }
 
+    /* режим стрельбы (N/B) тоже забирает клики целиком: курсор — прицел,
+     * ЛКМ пока ничего не делает (сам выстрел — следующий этап);
+     * случайный клик объект не выбирает и выделение не снимает */
+    if (g_shoot_mode != SHOOT_MODE_NONE && move_char_selected())
+        return;
+
     game_select_at(mx, my);
     if (g_selected < 0)
         info_close();        /* выбор снят — окно описания закрывается */
@@ -1091,6 +1240,27 @@ static void draw_status_lines(int x, int y0)
     } else {
         draw_string(g_txt_hint, x, y0 + 2 * line_h, size2);
     }
+
+    /* активный режим выбранного юнита с реальной стоимостью выстрела
+     * (objects_action_steps: Скорость уменьшает, низкая Мораль
+     * увеличивает базовую стоимость оружия) */
+    if (move_char_selected()) {
+        const char *mode = NULL;
+        int cost = 0;
+        if (g_move_mode) {
+            mode = g_fmt_mode_move;
+        } else if (g_shoot_mode == SHOOT_MODE_SNAP) {
+            mode = g_fmt_mode_snap;
+            cost = shoot_mode_cost(SHOOT_MODE_SNAP);
+        } else if (g_shoot_mode == SHOOT_MODE_AIMED) {
+            mode = g_fmt_mode_aim;
+            cost = shoot_mode_cost(SHOOT_MODE_AIMED);
+        }
+        if (mode) {
+            snprintf(buf, sizeof(buf), mode, cost);
+            draw_string(buf, x, y0 + 4 * line_h, size2);
+        }
+    }
 }
 
 /* Панель HUD внизу экрана (20% высоты, киберпанк-скин {hud} из
@@ -1136,7 +1306,7 @@ static void draw_info_window(void)
     const map_object *o = &g_map.objects[g_selected];
 
     char title[OBJECT_NAME_MAX];
-    char line[12][128];
+    char line[16][128];
     int n = 0;
 
     if (is_unit_type(o->type)) {
@@ -1154,33 +1324,54 @@ static void draw_info_window(void)
         snprintf(line[n++], sizeof(line[0]), g_fmt_vis, unit_vis_range());
         snprintf(line[n++], sizeof(line[0]), g_fmt_health,
                  o->stats.health, o->max_health);
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_speed,
                      o->stats.speed);
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_endurance,
                      o->stats.endurance);
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_accuracy,
                      o->stats.accuracy);
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_morale,
                      o->stats.morale);
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_armor,
                      o->stats.armor);
-        if (n < 12) {
+        if (n < 16) {
             inventory *inv = map_object_inventory(&g_map, g_selected);
             float kg = inventory_weight_kg(inv);
             snprintf(line[n++], sizeof(line[0]), g_fmt_steps,
                      objects_char_steps(&o->stats, kg));
         }
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_steps_left,
                      g_steps[g_selected]);
-        if (n < 12)
+        if (n < 16)
             snprintf(line[n++], sizeof(line[0]), g_fmt_commander,
                      o->stats.commander ? g_txt_yes : g_txt_no);
+
+        /* стоимость операций с выбранным основным оружием (в шагах)
+         * для ЭТОГО персонажа: objects_action_steps — Скорость
+         * уменьшает, низкая Мораль увеличивает базовую стоимость
+         * оружия (steps_quick_shot/steps_aimed_shot/steps_reload из
+         * config/objects.cfg) */
+        const game_object_desc *wd = selected_weapon_desc();
+        if (wd) {
+            if (n < 16)
+                snprintf(line[n++], sizeof(line[0]), g_fmt_snap_cost,
+                         objects_action_steps(&o->stats,
+                                              wd->steps_quick_shot));
+            if (n < 16)
+                snprintf(line[n++], sizeof(line[0]), g_fmt_aim_cost,
+                         objects_action_steps(&o->stats,
+                                              wd->steps_aimed_shot));
+            if (n < 16)
+                snprintf(line[n++], sizeof(line[0]), g_fmt_reload_steps,
+                         objects_action_steps(&o->stats,
+                                              wd->steps_reload));
+        }
 
         /* тайл персонажа 128x128 (img/hudimages.png) в правом верхнем
          * углу окна — по текущему количеству здоровья */
@@ -1220,6 +1411,18 @@ static void draw_info_window(void)
                 if (n < 8)
                     snprintf(line[n++], sizeof(line[0]), g_fmt_mag,
                              d->magazine_size);
+                /* базовая стоимость операций (шагов эталонного бойца:
+                 * Скорость 50, Мораль 50; реальная для конкретного
+                 * персонажа — в его окне описания) */
+                if (n < 8)
+                    snprintf(line[n++], sizeof(line[0]), g_fmt_snap_cost,
+                             d->steps_quick_shot);
+                if (n < 8)
+                    snprintf(line[n++], sizeof(line[0]), g_fmt_aim_cost,
+                             d->steps_aimed_shot);
+                if (n < 8)
+                    snprintf(line[n++], sizeof(line[0]),
+                             g_fmt_reload_steps, d->steps_reload);
             } else if (n < 8) {
                 snprintf(line[n++], sizeof(line[0]), g_fmt_count,
                          d->count, d->max_count);
@@ -1312,6 +1515,30 @@ static void draw_move_path(void)
     }
 }
 
+/* Прицел-курсор в режимах стрельбы (N/B): красный прицел
+ * ({target_marker} img/windows.png, ui_marker_draw UI_MARKER_TARGET) на
+ * ячейке под курсором мыши. Рисуется поверх карты до панели HUD. */
+static void draw_shoot_cursor(void)
+{
+    if (g_shoot_mode == SHOOT_MODE_NONE || g_move_active ||
+        g_turn != GAME_SIDE_PLAYER || !move_char_selected())
+        return;
+    int mx, my;
+    plat_mouse_pos(&mx, &my);
+    float wx, wy;
+    map_screen_to_world(&g_cam, mx, my, &wx, &wy);
+    int cx = (int)floorf(wx), cy = (int)floorf(wy);
+    if (cx < 0 || cy < 0 || cx >= g_map.w || cy >= g_map.h)
+        return;                  /* курсор вне карты — прицела нет      */
+    float tpx = map_tile_px(&g_cam);
+    int tpi = tpx >= 1.0f ? (int)tpx : 1;
+    int sw = plat_screen_width();
+    int sh = plat_screen_height();
+    int sx = (int)(((float)cx - g_cam.x) * tpx + (float)sw / 2.0f);
+    int sy = (int)(((float)cy - g_cam.y) * tpx + (float)sh / 2.0f);
+    ui_marker_draw(UI_MARKER_TARGET, sx, sy, tpi, tpi);
+}
+
 static void game_draw(void)
 {
     int sw = plat_screen_width();
@@ -1324,6 +1551,9 @@ static void game_draw(void)
 
     /* путь персонажа желтыми квадратиками (режим перемещения, J) */
     draw_move_path();
+
+    /* прицел-курсор (режимы стрельбы, N/B) */
+    draw_shoot_cursor();
 
     /* мигающая рамка выделенного объекта: светло-синяя у юнитов игрока,
      * зеленая у прочих объектов (юниты противника, предметы) */
@@ -1455,6 +1685,7 @@ int game_init(const char *map_filename)
     g_turn_timer = 0.0f;
     g_move_active = 0;
     g_move_mode = 0;
+    g_shoot_mode = SHOOT_MODE_NONE;
     memset(g_steps, 0, sizeof(g_steps));
     memset(g_steps_turn, 0, sizeof(g_steps_turn));
     g_confirm_open = 0;
@@ -1464,6 +1695,10 @@ int game_init(const char *map_filename)
     g_btn_gameover_ok = -1;
     inventory_init(&g_ground_inv);   /* сетка "Предметы на земле"      */
     g_ground_unit = -1;
+
+    /* подбор предметов с земли тратит 1 шаг персонажа (inventory_ui
+     * вызывает хуки при перетаскивании предмета в инвентарь) */
+    inventory_ui_set_pickup_hooks(can_pickup_item, on_item_picked);
 
     /* сразу раскрыть туман войны и сбросить шаги юнитов обеих сторон */
     game_turn_begin(GAME_SIDE_PLAYER);

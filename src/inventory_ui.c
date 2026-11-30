@@ -36,6 +36,12 @@ static inventory *g_ground = NULL; /* "Предметы на земле" (NULL �
 static const plat_image *g_atlas = NULL; /* атлас тайлов для картинок    */
 static int g_win_x, g_win_y, g_win_w, g_win_h;
 
+/* --- хуки подбора и сообщение внизу окна (основная игра) --- */
+static int  (*g_can_pickup)(void) = NULL; /* 1 — подбор разрешен          */
+static void (*g_on_picked)(void) = NULL;  /* предмет подобран             */
+static char g_msg[96];             /* сообщение внизу окна (Win-1251)    */
+static char g_txt_no_steps[64];    /* "Нет шагов: предмет не поднят"     */
+
 /* --- перетаскивание предмета --- */
 static int  g_drag = 0;            /* идет перетаскивание                */
 static inventory_item *g_drag_item = NULL;
@@ -59,6 +65,8 @@ static void init_strings(void)
     utf8_to_win1251("Основное оружие не выбрано",
                     g_txt_no_weapon, sizeof(g_txt_no_weapon));
     utf8_to_win1251("Магазин: %d/%d", g_fmt_mag, sizeof(g_fmt_mag));
+    utf8_to_win1251("Нет шагов: предмет не поднят",
+                    g_txt_no_steps, sizeof(g_txt_no_steps));
     g_strings_ready = 1;
 }
 
@@ -181,6 +189,27 @@ void inventory_ui_open(inventory *inv, inventory *ground,
     g_drag_ground = 0;
 }
 
+void inventory_ui_set_pickup_hooks(int (*can_pickup)(void),
+                                   void (*on_picked)(void))
+{
+    g_can_pickup = can_pickup;
+    g_on_picked = on_picked;
+}
+
+void inventory_ui_set_message(const char *msg_win1251)
+{
+    if (!msg_win1251 || !*msg_win1251) {
+        g_msg[0] = '\0';
+        return;
+    }
+    snprintf(g_msg, sizeof(g_msg), "%s", msg_win1251);
+}
+
+const char *inventory_ui_message(void)
+{
+    return g_msg[0] ? g_msg : NULL;
+}
+
 void inventory_ui_close(void)
 {
     if (!g_inv)
@@ -197,6 +226,7 @@ void inventory_ui_close(void)
     g_inv = NULL;
     g_ground = NULL;
     g_atlas = NULL;
+    g_msg[0] = '\0';   /* сообщение внизу окна не переживает закрытие */
 }
 
 /* ------------------------------------------------------------- мышь */
@@ -253,19 +283,29 @@ static void drag_finish(void)
     /* --- 1. клетка сетки инвентаря --- */
     if (cell_at(&lay, mx, my, &col, &row)) {
         if (g_drag_ground) {
-            /* предмет с земли переносится в инвентарь: пробуем клетку
-             * под курсором (текущий угол, затем поперечный), потом
-             * первое свободное место; совсем нет места — предмет
-             * возвращается на землю (на прежнюю клетку) */
-            int rot = g_drag_item->rotated;
-            if (inventory_transfer(g_inv, NULL, g_ground, g_drag_item,
-                                   col, row, rot) == 0 ||
-                inventory_transfer(g_inv, NULL, g_ground, g_drag_item,
-                                   col, row, rot ? 0 : 1) == 0 ||
-                inventory_transfer_find(g_inv, NULL, g_ground,
-                                        g_drag_item,
-                                        NULL, NULL, NULL) == 0) {
+            /* предмет с земли переносится в инвентарь: подбор стоит шаг
+             * персонажа — хук can_pickup решает, разрешен ли он (в ос-
+             * новной игре — остались ли шаги); запрещенный подбор ос-
+             * тавляет предмет на земле и показывает сообщение внизу
+             * окна. Сам перенос: пробуем клетку под курсором (текущий
+             * угол, затем поперечный), потом первое свободное место;
+             * совсем нет места — предмет возвращается на землю (на
+             * прежнюю клетку), шаг за неудавшийся подбор не тратится */
+            if (g_can_pickup && !g_can_pickup()) {
+                drag_return();
+                inventory_ui_set_message(g_txt_no_steps);
+            } else if (inventory_transfer(g_inv, NULL, g_ground,
+                                          g_drag_item, col, row,
+                                          g_drag_item->rotated) == 0 ||
+                       inventory_transfer(g_inv, NULL, g_ground,
+                                          g_drag_item, col, row,
+                                          g_drag_item->rotated ? 0 : 1) == 0 ||
+                       inventory_transfer_find(g_inv, NULL, g_ground,
+                                               g_drag_item,
+                                               NULL, NULL, NULL) == 0) {
                 /* предмет переложен в инвентарь */
+                if (g_on_picked)
+                    g_on_picked();
             } else {
                 drag_return();
             }
@@ -296,14 +336,20 @@ static void drag_finish(void)
     if (point_in(mx, my, lay.wp_x, lay.wp_y, lay.wp_w, lay.wp_h) &&
         g_drag_item->proto->cls == OBJ_CLASS_WEAPON) {
         if (g_drag_ground) {
-            /* оружие с земли: переносится в инвентарь на первое
-             * свободное место и назначается основным; нет места —
-             * возвращается на землю */
+            /* оружие с земли: подбор тоже стоит шаг (как и перенос в
+             * клетку инвентаря); переносится в инвентарь на первое
+             * свободное место и назначается основным; нет шагов или
+             * места — возвращается на землю */
             inventory_item *new_it = NULL;
-            if (inventory_transfer_find(g_inv, &new_it,
-                                        g_ground, g_drag_item,
-                                        NULL, NULL, NULL) == 0) {
+            if (g_can_pickup && !g_can_pickup()) {
+                drag_return();
+                inventory_ui_set_message(g_txt_no_steps);
+            } else if (inventory_transfer_find(g_inv, &new_it,
+                                               g_ground, g_drag_item,
+                                               NULL, NULL, NULL) == 0) {
                 g_inv->selected_weapon = new_it;
+                if (g_on_picked)
+                    g_on_picked();
             } else {
                 drag_return();
             }
@@ -604,5 +650,18 @@ void inventory_ui_draw(void)
         draw_item_image(g_drag_item, px, py, sx * lay.cell, sy * lay.cell);
         plat_draw_rect_frame(px, py, sx * lay.cell, sy * lay.cell,
                              cr, cg, cb);
+    }
+
+    /* сообщение внизу окна (остаток шагов, отказ в подборе и т.п.):
+     * по центру нижнего края окна, с красной рамкой-подчеркиванием */
+    if (g_msg[0]) {
+        int sh = plat_screen_height();
+        float size = 0.016f;
+        int tw = string_width(g_msg, size);
+        int ty = lay.win_y + lay.win_h - (int)(size * (float)sh) - 10;
+        int tx = lay.win_x + (lay.win_w - tw) / 2;
+        draw_string(g_msg, tx, ty, size);
+        plat_draw_rect_frame(tx - 8, ty - 4, tw + 16,
+                             (int)(size * (float)sh) + 8, 255, 80, 80);
     }
 }
