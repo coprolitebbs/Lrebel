@@ -60,6 +60,16 @@ void plat_draw_image_rot(const plat_image *img,
                          int dst_x, int dst_y, int dst_w, int dst_h,
                          int quarter_turns);
 
+/* То же, но фрагмент поворачивается на произвольный угол angle_degrees
+ * градусов ПО ЧАСОВОЙ стрелке вокруг центра конечного прямоугольника
+ * (летящие выстрелы: тайл снаряда нарисован направленным вправо и
+ * доворачивается до вектора полета; экранные оси: x вправо, y вниз).
+ * angle_degrees = 0 — как plat_draw_image. */
+void plat_draw_image_angle(const plat_image *img,
+                           int src_x, int src_y, int src_w, int src_h,
+                           int dst_x, int dst_y, int dst_w, int dst_h,
+                           float angle_degrees);
+
 /* Завершает кадр и показывает его на экране. */
 void plat_flip_frame(void);
 

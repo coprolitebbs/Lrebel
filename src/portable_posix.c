@@ -288,6 +288,26 @@ void plat_draw_image_rot(const plat_image *img,
                      &center, SDL_FLIP_NONE);
 }
 
+void plat_draw_image_angle(const plat_image *img,
+                           int src_x, int src_y, int src_w, int src_h,
+                           int dst_x, int dst_y, int dst_w, int dst_h,
+                           float angle_degrees)
+{
+    if (!img || !img->tex)
+        return;
+    SDL_Rect src = { src_x, src_y, src_w, src_h };
+    SDL_Rect dst = { dst_x, dst_y, dst_w, dst_h };
+    SDL_Point center = { dst_w / 2, dst_h / 2 };
+    /* SDL при положительном угле вращает по часовой стрелке в экранных
+     * осях (y — вниз) — проверено рендером с чтением пикселей; угол полета
+     * из atan2(dy, dx) в тех же экранных осях (+90 — вниз на экране),
+     * поэтому знак НЕ инвертируется: при angle_degrees = 90 фрагмент,
+     * нарисованный «вправо», «смотрит» вниз, при -90 — вверх. */
+    double angle = (double)angle_degrees;
+    SDL_RenderCopyEx(g_renderer, img->tex, &src, &dst, angle,
+                     &center, SDL_FLIP_NONE);
+}
+
 void plat_draw_rect_frame(int x, int y, int w, int h,
                           unsigned char r, unsigned char g, unsigned char b)
 {

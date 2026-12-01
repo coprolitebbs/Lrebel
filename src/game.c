@@ -127,6 +127,38 @@ enum {
 };
 static int g_shoot_mode = SHOOT_MODE_NONE;
 
+/* -------------------------------------- летящие выстрелы (N/B) ------- */
+
+/* Выстрел в полете: генерируется по ЛКМ в режиме стрельбы по живому
+ * юниту противника (шагов стрелка хватает, цель не труп, цель в
+ * раскрытой из тумана войны ячейке, дистанция не больше дальности
+ * выстрела). Попадание решается при старте по шансу objects_shot_
+ * hit_chance (Меткость стрелка с поправкой низкой Морали, множитель
+ * прицельного режима и падение с дистанцией); при промахе снаряд
+ * летит мимо цели со случайным смещением, при попадании — в цель, и
+ * по прибытию наносит урон objects_shot_damage (базовый урон прото-
+ * типа выстрела минус Броня цели). Здоровье цели обнулилось — юнит
+ * рисуется трупом (dir = OBJ_DIR_CORPSE, тайл трупа строки фракции).
+ * Тайл летящего снаряда берется из прототипа выстрела ({shotN} в
+ * config/objects.cfg: ряд/колонка в img/gtiles.png, дальность, урон,
+ * скорость полета) и поворачивается по вектору полета. */
+#define GAME_SHOTS_MAX 8
+
+typedef struct game_shot {
+    int   used;    /* слот занят                                          */
+    int   proto;   /* индекс прототипа выстрела (objects_shot)            */
+    int   target;  /* индекс объекта-цели                                 */
+    float x, y;    /* текущая позиция центра снаряда, клетки карты        */
+    float dx, dy;  /* единичный вектор полета                             */
+    float angle;   /* угол полета для поворота тайла, градусов            */
+    float dist;    /* длина полета, клеток                                */
+    float traveled;/* пройдено клеток                                     */
+    float speed;   /* скорость полета, клеток/сек (из прототипа)          */
+    int   hit;     /* 1 — попадание (решено при старте полета)            */
+} game_shot;
+
+static game_shot g_shots[GAME_SHOTS_MAX];
+
 /* Путь под курсором мыши (пересчитывается при смене ячейки курсора):
  * длина не больше остатка шагов выбранного персонажа. */
 static nav_path g_hover_path;
@@ -154,6 +186,7 @@ static char g_txt_hint[160];        /* подсказка управления  
 static char g_fmt_ctrl[64];         /* "Управление: %s"                    */
 static char g_fmt_vis[80];          /* "Дальность видимости: %d"           */
 static char g_fmt_damage[64];       /* "Повреждение: %d"                   */
+static char g_fmt_range[64];        /* "Дальность: %d шагов"               */
 static char g_fmt_reload[96];       /* "Перезарядка (в ходах): %d"         */
 static char g_fmt_mag[64];          /* "Магазин: %d"                       */
 static char g_fmt_count[64];        /* "В наборе: %d из %d"                */
@@ -197,6 +230,7 @@ static void init_strings(void)
     utf8_to_win1251("Управление: %s", g_fmt_ctrl, sizeof(g_fmt_ctrl));
     utf8_to_win1251("Дальность видимости: %d", g_fmt_vis, sizeof(g_fmt_vis));
     utf8_to_win1251("Повреждение: %d", g_fmt_damage, sizeof(g_fmt_damage));
+    utf8_to_win1251("Дальность: %d шагов", g_fmt_range, sizeof(g_fmt_range));
     utf8_to_win1251("Перезарядка (в ходах): %d",
                     g_fmt_reload, sizeof(g_fmt_reload));
     utf8_to_win1251("Магазин: %d", g_fmt_mag, sizeof(g_fmt_mag));
@@ -731,6 +765,211 @@ static int shoot_mode_cost(int mode)
                                 shoot_mode_base_cost(mode));
 }
 
+/* Дистанция между ячейками в шагах (клетках карты): максимум смещений
+ * по осям — столько шагов по 8 направлениям нужно, чтобы дойти (как и
+ * дальность выстрела из config/objects.cfg, ключ range секции {shotN}). */
+static int cell_dist_steps(int x0, int y0, int x1, int y1)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    if (dx < 0)
+        dx = -dx;
+    if (dy < 0)
+        dy = -dy;
+    return dx > dy ? dx : dy;
+}
+
+/* Живой юнит противника в ячейке (cx, cy) для стрельбы: юнит, чья
+ * сторона не сторона стрелка, со здоровьем больше 0 (не труп), в
+ * ячейке, раскрытой из "тумана войны" игрока (по невидимому стрелять
+ * нельзя). -1 — цели в ячейке нет. */
+static int find_shot_target(int cx, int cy)
+{
+    if (cx < 0 || cy < 0 || cx >= g_map.w || cy >= g_map.h)
+        return -1;
+    if (!g_fog[GAME_SIDE_PLAYER][cy * g_map.w + cx])
+        return -1;               /* ячейка не раскрыта — цели не видно  */
+    for (int i = 0; i < g_map.object_count; i++) {
+        const map_object *o = &g_map.objects[i];
+        if ((int)floorf(o->x) != cx || (int)floorf(o->y) != cy)
+            continue;
+        if (!is_unit_type(o->type) || o->stats.health <= 0)
+            continue;
+        if (unit_side(o->type) == GAME_SIDE_PLAYER)
+            continue;            /* свой юнит — по своим не стреляем    */
+        return i;
+    }
+    return -1;
+}
+
+/* Выстрел по ячейке под курсором (ЛКМ в режиме стрельбы, ход игрока).
+ * Проверяются: выбранное основное оружие с назначенным прототипом
+ * выстрела (shot=N в config/objects.cfg), запас шагов (не меньше
+ * реальной стоимости выстрела objects_action_steps), живой юнит
+ * противника в ячейке (find_shot_target) и дальность выстрела.
+ * Израсходованные шаги списываются сразу; стрелок поворачивается к
+ * цели; попадание/промах решаются при старте полета. */
+static void try_shoot_at(int mx, int my)
+{
+    if (!move_char_selected())
+        return;
+    map_object *sh = &g_map.objects[g_selected];
+    const game_object_desc *wd = selected_weapon_desc();
+    if (!wd || wd->shot_index < 0)
+        return;                  /* у оружия нет прототипа выстрела     */
+    const shot_desc *sd = objects_shot(wd->shot_index);
+    if (!sd)
+        return;
+
+    int cost = shoot_mode_cost(g_shoot_mode);
+    if (cost <= 0 || g_steps[g_selected] < cost)
+        return;                  /* шагов на выстрел не хватает         */
+
+    float wx, wy;
+    map_screen_to_world(&g_cam, mx, my, &wx, &wy);
+    int cx = (int)floorf(wx), cy = (int)floorf(wy);
+    int target = find_shot_target(cx, cy);
+    if (target < 0)
+        return;                  /* в ячейке нет живого противника      */
+    const map_object *t = &g_map.objects[target];
+    int dist = cell_dist_steps((int)floorf(sh->x), (int)floorf(sh->y), cx, cy);
+    if (dist > sd->range_steps)
+        return;                  /* цель дальше дальности выстрела      */
+
+    /* свободный слот летящего выстрела */
+    game_shot *s = NULL;
+    for (int i = 0; i < GAME_SHOTS_MAX; i++)
+        if (!g_shots[i].used) {
+            s = &g_shots[i];
+            break;
+        }
+    if (!s) {
+        fprintf(stderr, "game: слоты выстрелов заполнены — выстрел "
+                        "не произведен\n");
+        return;
+    }
+
+    g_steps[g_selected] -= cost; /* шаги списываются за выстрел         */
+
+    /* стрелок поворачивается к цели */
+    int dir = map_dir_from_delta(cx - (int)floorf(sh->x),
+                                 cy - (int)floorf(sh->y));
+    if (dir >= 0)
+        sh->dir = dir;
+
+    /* попадание решается при старте: шанс objects_shot_hit_chance —
+     * Меткость стрелка с поправкой низкой Морали, прицельный выстрел
+     * точнее, с дистанцией шанс падает */
+    int aimed = (g_shoot_mode == SHOOT_MODE_AIMED);
+    int chance = objects_shot_hit_chance(&sh->stats, aimed, dist,
+                                         sd->range_steps);
+    int hit = (rand() % 100) < chance;
+
+    /* траектория: от центра ячейки стрелка к центру ячейки цели; при
+     * промахе — мимо цели, со случайным смещением 0.5..1.5 клетки      */
+    float from_x = sh->x + 0.5f, from_y = sh->y + 0.5f;
+    float to_x = t->x + 0.5f, to_y = t->y + 0.5f;
+    if (!hit) {
+        float ang = (float)(rand() % 360) * (3.14159265f / 180.0f);
+        float off = 0.5f + (float)(rand() % 100) / 100.0f;
+        to_x += cosf(ang) * off;
+        to_y += sinf(ang) * off;
+    }
+    float dx = to_x - from_x, dy = to_y - from_y;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.01f)
+        len = 0.01f;
+
+    memset(s, 0, sizeof(*s));
+    s->used = 1;
+    s->proto = wd->shot_index;
+    s->target = target;
+    s->x = from_x;
+    s->y = from_y;
+    s->dx = dx / len;
+    s->dy = dy / len;
+    s->angle = atan2f(dy, dx) * (180.0f / 3.14159265f);
+    s->dist = len;
+    s->speed = sd->flight_speed;
+    s->hit = hit;
+}
+
+/* Прибытие выстрела: при попадании цель получает урон objects_shot_
+ * damage (базовый урон прототипа выстрела минус Броня цели); здоровье
+ * обнулилось — юнит рисуется трупом (тайл трупа, dir = OBJ_DIR_CORPSE).
+ * По трупу урон не проходит (цель со здоровьем больше 0 — условие
+ * попадания). */
+static void shot_impact(const game_shot *s)
+{
+    const shot_desc *sd = objects_shot(s->proto);
+    if (!sd || s->target < 0 || s->target >= g_map.object_count)
+        return;
+    map_object *t = &g_map.objects[s->target];
+    if (!is_unit_type(t->type) || t->stats.health <= 0 || !s->hit)
+        return;
+    int dmg = objects_shot_damage(sd->damage, t->stats.armor);
+    if (dmg <= 0)
+        return;
+    t->stats.health -= dmg;
+    if (t->stats.health < 0)
+        t->stats.health = 0;
+    if (t->stats.health == 0)
+        t->dir = OBJ_DIR_CORPSE; /* обнулилось — рисуется как труп      */
+}
+
+/* Полет выстрелов: смещение снарядов по вектору полета; по достижении
+ * точки прибытия — попадание/промах разрешаются (shot_impact), слот
+ * освобождается. */
+static void shots_update(float dt)
+{
+    for (int i = 0; i < GAME_SHOTS_MAX; i++) {
+        game_shot *s = &g_shots[i];
+        if (!s->used)
+            continue;
+        s->traveled += s->speed * dt;
+        if (s->traveled >= s->dist) {
+            shot_impact(s);
+            s->used = 0;
+            continue;
+        }
+        s->x += s->dx * s->speed * dt;
+        s->y += s->dy * s->speed * dt;
+    }
+}
+
+/* Отрисовка летящих выстрелов: тайл прототипа из img/gtiles.png,
+ * повернутый по вектору полета, в текущей позиции снаряда. Выстрелы
+ * рисуются поверх карты (после юнитов) до панели HUD; в ячейках, не
+ * раскрытых из "тумана войны" игрока, не рисуются. */
+static void shots_draw(void)
+{
+    if (!g_tiles)
+        return;
+    int sw = plat_screen_width();
+    int sh = plat_screen_height();
+    float tpx = map_tile_px(&g_cam);
+    int tpi = tpx >= 1.0f ? (int)tpx : 1;
+    for (int i = 0; i < GAME_SHOTS_MAX; i++) {
+        const game_shot *s = &g_shots[i];
+        if (!s->used)
+            continue;
+        const shot_desc *sd = objects_shot(s->proto);
+        if (!sd || sd->tile_row <= 0 || sd->tile_col <= 0)
+            continue;
+        int cx = (int)floorf(s->x), cy = (int)floorf(s->y);
+        if (cx < 0 || cy < 0 || cx >= g_map.w || cy >= g_map.h)
+            continue;
+        if (!g_fog[GAME_SIDE_PLAYER][cy * g_map.w + cx])
+            continue;
+        int sx = (int)((s->x - 0.5f - g_cam.x) * tpx + (float)sw / 2.0f);
+        int sy = (int)((s->y - 0.5f - g_cam.y) * tpx + (float)sh / 2.0f);
+        plat_draw_image_angle(g_tiles,
+                              (sd->tile_col - 1) * MAP_TILE_PX,
+                              (sd->tile_row - 1) * MAP_TILE_PX,
+                              MAP_TILE_PX, MAP_TILE_PX,
+                              sx, sy, tpi, tpi, s->angle);
+    }
+}
+
 /* Пересчет пути под курсором мыши в режиме перемещения: от ячейки
  * выбранного персонажа к ячейке под курсором, длиной не больше остатка
  * шагов персонажа. Пересчитывается при смене ячейки курсора (и после
@@ -1185,10 +1424,13 @@ static void game_handle_mouse(void)
     }
 
     /* режим стрельбы (N/B) тоже забирает клики целиком: курсор — прицел,
-     * ЛКМ пока ничего не делает (сам выстрел — следующий этап);
+     * ЛКМ по ячейке с живым юнитом противника производит выстрел (если
+     * шагов хватает, цель не труп и она в пределах дальности выстрела);
      * случайный клик объект не выбирает и выделение не снимает */
-    if (g_shoot_mode != SHOOT_MODE_NONE && move_char_selected())
+    if (g_shoot_mode != SHOOT_MODE_NONE && move_char_selected()) {
+        try_shoot_at(mx, my);
         return;
+    }
 
     game_select_at(mx, my);
     if (g_selected < 0)
@@ -1402,32 +1644,40 @@ static void draw_info_window(void)
                 if (d->desc[k][0])
                     snprintf(line[n++], sizeof(line[0]), "%s", d->desc[k]);
             if (d->cls == OBJ_CLASS_WEAPON) {
-                if (n < 8)
+                /* урон и дальность — из прототипа выстрела ({shotN} в
+                 * config/objects.cfg, ключ shot=N), если он назначен;
+                 * без прототипа — урон из описания оружия             */
+                const shot_desc *shd =
+                    d->shot_index >= 0 ? objects_shot(d->shot_index) : NULL;
+                if (n < 16)
                     snprintf(line[n++], sizeof(line[0]), g_fmt_damage,
-                             d->damage);
-                if (n < 8)
+                             shd ? shd->damage : d->damage);
+                if (shd && n < 16)
+                    snprintf(line[n++], sizeof(line[0]), g_fmt_range,
+                             shd->range_steps);
+                if (n < 16)
                     snprintf(line[n++], sizeof(line[0]), g_fmt_reload,
                              d->reload_turns);
-                if (n < 8)
+                if (n < 16)
                     snprintf(line[n++], sizeof(line[0]), g_fmt_mag,
                              d->magazine_size);
                 /* базовая стоимость операций (шагов эталонного бойца:
                  * Скорость 50, Мораль 50; реальная для конкретного
                  * персонажа — в его окне описания) */
-                if (n < 8)
+                if (n < 16)
                     snprintf(line[n++], sizeof(line[0]), g_fmt_snap_cost,
                              d->steps_quick_shot);
-                if (n < 8)
+                if (n < 16)
                     snprintf(line[n++], sizeof(line[0]), g_fmt_aim_cost,
                              d->steps_aimed_shot);
-                if (n < 8)
+                if (n < 16)
                     snprintf(line[n++], sizeof(line[0]),
                              g_fmt_reload_steps, d->steps_reload);
-            } else if (n < 8) {
+            } else if (n < 16) {
                 snprintf(line[n++], sizeof(line[0]), g_fmt_count,
                          d->count, d->max_count);
             }
-            if (n < 8)
+            if (n < 16)
                 snprintf(line[n++], sizeof(line[0]), g_fmt_weight,
                          d->weight_kg);
         }
@@ -1572,6 +1822,9 @@ static void game_draw(void)
         plat_draw_blink_frame(sx - 2, sy - 2, tpi + 4, tpi + 4, cr, cg, cb);
     }
 
+    /* летящие выстрелы (режимы стрельбы N/B) — поверх карты и юнитов */
+    shots_draw();
+
     /* панель HUD внизу экрана — поверх карты, до модальных окон:
      * окно описания (правая половина) и инвентарь (левая половина)
      * перекрывают панель в своих зонах, как и верхнюю строку раньше */
@@ -1696,6 +1949,8 @@ int game_init(const char *map_filename)
     inventory_init(&g_ground_inv);   /* сетка "Предметы на земле"      */
     g_ground_unit = -1;
 
+    memset(g_shots, 0, sizeof(g_shots)); /* слоты летящих выстрелов     */
+
     /* подбор предметов с земли тратит 1 шаг персонажа (inventory_ui
      * вызывает хуки при перетаскивании предмета в инвентарь) */
     inventory_ui_set_pickup_hooks(can_pickup_item, on_item_picked);
@@ -1729,6 +1984,7 @@ void game_frame(float dt)
     if (!dialog_open()) {
         camera_update(&g_cam, dt);   /* WASD — перемещение камеры         */
         movement_update(dt);         /* анимация хода персонажа по пути   */
+        shots_update(dt);            /* полет выстрелов, попадания        */
 
         /* ход компьютера: пауза, прототип ИИ (cpu_turn_think), проверка
          * окончания партии и возврат хода игроку (сброс шагов и раскрытие

@@ -25,6 +25,9 @@ static int              g_object_count = 0;
 static character_desc g_characters[CHARACTERS_MAX];
 static int            g_character_count = 0;
 
+static shot_desc g_shots[SHOTS_MAX];
+static int       g_shot_count = 0;
+
 /* фракции: название (Windows-1251) и флаг управления игроком */
 static char g_faction_names[CHAR_FACTION_COUNT][OBJECT_NAME_MAX];
 static int  g_faction_player[CHAR_FACTION_COUNT];
@@ -124,6 +127,48 @@ static void init_faction_defaults(void)
 
 /* ------------------------------------------------------------ загрузка */
 
+/* Чтение секций {shotN} — прототипов выстрелов (летящих снарядов):
+ * тайл в img/gtiles.png (tile_row/tile_col, с 1), дальность в шагах
+ * (range, SHOT_DEFAULT_RANGE), базовый урон (damage), скорость полета
+ * (speed, клеток/сек — SHOT_DEFAULT_FLIGHT_SPD). Секции должны идти
+ * без пропусков, как {objectN}. */
+static void load_shots(const config *cfg)
+{
+    g_shot_count = 0;
+    for (int n = 0; n < SHOTS_MAX; n++) {
+        char sect[24];
+        snprintf(sect, sizeof(sect), "shot%d", n + 1);
+        const char *name = config_get(cfg, sect, "name", NULL);
+        if (!name)
+            continue; /* секции нет — чтение до первого пропуска        */
+        if (g_shot_count != n)
+            fprintf(stderr, "objects: пропуск секции {%s} — секции shotN "
+                            "должны идти без пропусков\n", sect);
+
+        shot_desc *sh = &g_shots[g_shot_count++];
+        memset(sh, 0, sizeof(*sh));
+
+        copy_win1251(sh->name, sizeof(sh->name), name);
+        sh->tile_row = config_get_int(cfg, sect, "tile_row", 0);
+        sh->tile_col = config_get_int(cfg, sect, "tile_col", 0);
+        if (sh->tile_row < 0)
+            sh->tile_row = 0;
+        if (sh->tile_col < 0)
+            sh->tile_col = 0;
+        sh->range_steps = config_get_int(cfg, sect, "range",
+                                         SHOT_DEFAULT_RANGE);
+        if (sh->range_steps < 1)
+            sh->range_steps = SHOT_DEFAULT_RANGE;
+        sh->damage = config_get_int(cfg, sect, "damage", 0);
+        if (sh->damage < 0)
+            sh->damage = 0;
+        sh->flight_speed = config_get_float(cfg, sect, "speed",
+                                            SHOT_DEFAULT_FLIGHT_SPD);
+        if (sh->flight_speed <= 0.0f)
+            sh->flight_speed = SHOT_DEFAULT_FLIGHT_SPD;
+    }
+}
+
 static void load_objects(const config *cfg)
 {
     g_object_count = 0;
@@ -171,6 +216,19 @@ static void load_objects(const config *cfg)
         o->weight_kg = config_get_float(cfg, sect, "weight", 0.0f);
         if (o->weight_kg < 0.0f)
             o->weight_kg = 0.0f;
+
+        /* прототип выстрела (секция {shotN}, ключ shot=N, с 1): элемент
+         * массива прототипов выстрелов, -1 — у оружия нет выстрела      */
+        o->shot_index = -1;
+        int shot_no = config_get_int(cfg, sect, "shot", 0);
+        if (shot_no > 0) {
+            if (shot_no <= g_shot_count)
+                o->shot_index = shot_no - 1;
+            else
+                fprintf(stderr, "objects: '%s': ключ shot=%d превышает "
+                                "число секций {shotN} (%d) — выстрела "
+                                "нет\n", o->name, shot_no, g_shot_count);
+        }
 
         /* стоимость операций с оружием в шагах: дефолт по категории
          * (весу) — пистолеты 3/4/2, винтовки 4/5/3, тяжелое 6/7/5
@@ -409,6 +467,7 @@ int objects_load(const char *cfg_path)
         return -1;
     }
 
+    load_shots(cfg);
     load_objects(cfg);
     load_factions(cfg);
     load_characters(cfg);
@@ -443,6 +502,61 @@ const character_desc *objects_character(int index)
     if (index < 0 || index >= g_character_count)
         return NULL;
     return &g_characters[index];
+}
+
+int objects_shot_count(void)
+{
+    return g_shot_count;
+}
+
+const shot_desc *objects_shot(int index)
+{
+    if (index < 0 || index >= g_shot_count)
+        return NULL;
+    return &g_shots[index];
+}
+
+int objects_shot_hit_chance(const map_char_stats *shooter, int aimed,
+                            int dist_steps, int range_steps)
+{
+    /* Механика попадания (по мотивам Rebel Star): база — Меткость
+     * стрелка; низкая Мораль снижает Меткость (суетливый боец прома-
+     * хивается — множитель 0.75 при 0 .. 1.25 при 100, 1.0 при 50);
+     * прицельный выстрел точнее навскидку (множитель 1.25 — он и
+     * дороже в шагах); с дистанцией шанс падает линейно до 0.5 на
+     * предельной дальности. Результат округляется и ограничивается
+     * 0..100 (меткость 0 — промах всегда, 100 в упор — без промаха). */
+    if (!shooter)
+        return 0;
+    float k_morale = 0.75f + (float)shooter->morale / 200.0f;
+    float k_mode = aimed ? 1.25f : 1.0f;
+    float k_dist = 1.0f;
+    if (range_steps > 0 && dist_steps > 0)
+        k_dist = 1.0f - 0.5f * (float)dist_steps / (float)range_steps;
+    if (k_dist < 0.25f)
+        k_dist = 0.25f;
+    if (k_dist > 1.0f)
+        k_dist = 1.0f;
+    float chance = (float)shooter->accuracy * k_morale * k_mode * k_dist;
+    if (chance < 0.0f)
+        chance = 0.0f;
+    if (chance > 100.0f)
+        chance = 100.0f;
+    return (int)(chance + 0.5f);
+}
+
+int objects_shot_damage(int base_damage, int armor)
+{
+    /* Урон выстрела: базовый урон прототипа выстрела уменьшается на
+     * показатель Брони цели (Броня — простой вычет); Броня не может
+     * погасить урон целиком — при base_damage > 0 цель получает хотя
+     * бы 1 урона; base_damage <= 0 — урона нет. */
+    if (base_damage <= 0)
+        return 0;
+    int dmg = base_damage - armor;
+    if (dmg < 1)
+        dmg = 1;
+    return dmg;
 }
 
 const char *objects_faction_name(char_faction faction)
